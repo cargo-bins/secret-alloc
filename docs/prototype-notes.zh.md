@@ -54,6 +54,7 @@
 - 每个 size class 的空闲 span 链表改成侵入式双向链表，`deallocate` 不再分配；每个 class 保留最后一个空 span，避免反复建页。
 - dealloc 先查活块再查 fork 前的旧区间；新区域如果和旧区间重叠（占位映射失败时）就拒绝。
 - 测试：逻辑测试改用 Plain 池（新内核按用户计费，并行测试会互相吃额度）；memlock 测试改成“不会 SIGBUS”的性质测试，新旧内核都适用；guard page 测试改查 `/proc/self/maps`。
+- 第二轮 review：`mremap(MREMAP_FIXED)` 会先拆掉目标再可能失败（ENOMEM），这时预留区中间可能已有空洞，只拆两个 guard page、泄漏中间那段地址（不占内存）；`/dev/zero` 只打开一次，打不开时当作不支持 memfd_secret；fork 测试的 SIGSEGV 改在孙进程里触发（也覆盖了第二代 fork 的重置）；`dead` 在映射时预留容量，fork 子进程里不再分配。
 - 设计注意：活着的 memfd_secret 映射会阻止休眠，池不归还区域，所以用过 memfd_secret 的进程退出前都会阻止休眠。
 
 ## 没做

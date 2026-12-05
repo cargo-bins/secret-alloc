@@ -72,6 +72,7 @@ mod imp {
         MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED,
         PROT_NONE, PROT_READ, PROT_WRITE, c_int, c_void,
     };
+    use std::sync::OnceLock;
 
     pub(super) fn page_size() -> usize {
         // SAFETY: sysconf has no preconditions.
@@ -94,20 +95,19 @@ mod imp {
     pub(super) fn map(len: usize, kind: BackingKind, guard: bool) -> io::Result<Mapping> {
         let g = if guard { page_size() } else { 0 };
         let area_len = len + 2 * g;
-        // Reserve the whole area as PROT_NONE first and fill the middle in a way that
-        // either succeeds or leaves the placeholder untouched. The area never has a
-        // hole, so the munmap on failure cannot hit another thread's new mapping.
+        // Reserve the whole area as PROT_NONE first, then fill the middle. Each fill
+        // step either succeeds or leaves the placeholder untouched, except a failed
+        // mremap (see below), so the munmap on failure cannot hit another thread's
+        // new mapping.
         // No MAP_NORESERVE: making it writable later then charges overcommit normally.
         // SAFETY: fresh mapping at a kernel-chosen address.
         let area = unsafe { placeholder(null_mut(), area_len, 0)? };
         // SAFETY: area..area+area_len is ours.
         let data = unsafe { area.add(g) };
-        let r = unsafe {
-            match kind {
-                BackingKind::MemfdSecret => map_memfd_secret(data, len),
-                BackingKind::Mlocked => make_rw(data, len, true),
-                BackingKind::Plain => make_rw(data, len, false),
-            }
+        let r = match kind {
+            BackingKind::MemfdSecret => unsafe { map_memfd_secret(data, len) },
+            BackingKind::Mlocked => unsafe { make_rw(data, len, true) }.map_err(Fill::Intact),
+            BackingKind::Plain => unsafe { make_rw(data, len, false) }.map_err(Fill::Intact),
         };
         // memfd_secret VMAs already get VM_DONTDUMP from the kernel; harmless to repeat.
         // MADV_DONTFORK (not WIPEONFORK) for every kind: WIPEONFORK does not work on the
@@ -116,14 +116,29 @@ mod imp {
         let r = r.and_then(|()| unsafe {
             libc::madvise(data.cast(), len, libc::MADV_DONTDUMP);
             if libc::madvise(data.cast(), len, libc::MADV_DONTFORK) != 0 {
-                return Err(io::Error::last_os_error());
+                return Err(Fill::Intact(io::Error::last_os_error()));
             }
             Ok(())
         });
-        if let Err(e) = r {
-            // SAFETY: the area is still exclusively ours and has no holes.
-            unsafe { libc::munmap(area.cast(), area_len) };
-            return Err(e);
+        match r {
+            Ok(()) => {}
+            Err(Fill::Intact(e)) => {
+                // SAFETY: the area is still exclusively ours and has no holes.
+                unsafe { libc::munmap(area.cast(), area_len) };
+                return Err(e);
+            }
+            Err(Fill::Hole(e)) => {
+                // The middle may be partly unmapped and already reused by another
+                // thread: unmap only the guard pages and leak the middle's address
+                // range (it holds no memory of ours).
+                unsafe {
+                    if g != 0 {
+                        libc::munmap(area.cast(), g);
+                        libc::munmap(data.add(len).cast(), g);
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(Mapping {
             // SAFETY: mmap never returns null on success here.
@@ -133,6 +148,14 @@ mod imp {
             area: unsafe { NonNull::new_unchecked(area) },
             area_len,
         })
+    }
+
+    /// How a failed fill left the placeholder.
+    enum Fill {
+        /// Untouched: the whole area can be unmapped.
+        Intact(io::Error),
+        /// Possibly partly unmapped (failed mremap).
+        Hole(io::Error),
     }
 
     /// `mprotect` on the placeholder either succeeds or changes nothing.
@@ -152,13 +175,32 @@ mod imp {
         Ok(())
     }
 
-    unsafe fn map_memfd_secret(data: *mut u8, len: usize) -> io::Result<()> {
+    unsafe fn map_memfd_secret(data: *mut u8, len: usize) -> Result<(), Fill> {
+        let tmp = unsafe { map_memfd_secret_tmp(len) }.map_err(Fill::Intact)?;
+        // Move it over the placeholder in one step. mremap unmaps the target before
+        // it can still fail (e.g. ENOMEM in move_vma), so a failure here may leave
+        // a hole.
+        let flags = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
+        let r = check(unsafe { libc::mremap(tmp.cast(), len, len, flags, data) });
+        r.map(drop).map_err(|e| {
+            // SAFETY: a failed mremap leaves the source in place; dropping it
+            // releases its memlock charge.
+            unsafe { libc::munmap(tmp.cast(), len) };
+            Fill::Hole(e)
+        })
+    }
+
+    /// A prefaulted memfd_secret mapping of `len` bytes at a kernel-chosen address.
+    /// A failure leaves nothing behind.
+    unsafe fn map_memfd_secret_tmp(len: usize) -> io::Result<*mut u8> {
+        // Without /dev/zero the pages cannot be prefaulted (see `prefault`); report
+        // it like a missing syscall so the pool stops trying memfd_secret.
+        let zero = dev_zero().ok_or(io::ErrorKind::Unsupported)?;
         // SAFETY: plain syscall.
         let fd = unsafe { libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC) } as c_int;
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        // Map at a kernel-chosen address first: a failure there leaves nothing behind.
         // Older kernels fail with EAGAIN here when RLIMIT_MEMLOCK would be exceeded.
         let tmp = unsafe {
             if libc::ftruncate(fd, len as libc::off_t) != 0 {
@@ -177,16 +219,21 @@ mod imp {
         // The mapping keeps the file alive; the fd is not needed any more.
         unsafe { libc::close(fd) };
         let tmp = tmp?;
-        let r = unsafe { prefault(tmp, len) }.and_then(|()| {
-            // Move it over the placeholder in one step (no hole in between).
-            let flags = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
-            check(unsafe { libc::mremap(tmp.cast(), len, len, flags, data) }).map(drop)
-        });
-        if r.is_err() {
+        unsafe { prefault(zero, tmp, len) }.inspect_err(|_| {
             // SAFETY: tmp is our own mapping; dropping it releases its memlock charge.
             unsafe { libc::munmap(tmp.cast(), len) };
-        }
-        r
+        })?;
+        Ok(tmp)
+    }
+
+    /// `/dev/zero`, opened once and kept open (`O_CLOEXEC`) for the process.
+    fn dev_zero() -> Option<c_int> {
+        static FD: OnceLock<Option<c_int>> = OnceLock::new();
+        *FD.get_or_init(|| {
+            // SAFETY: plain open of a constant path.
+            let fd = unsafe { libc::open(c"/dev/zero".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            (fd >= 0).then_some(fd)
+        })
     }
 
     /// Linux 7.3 (and stable backports, e.g. Debian 6.1.192/6.12.113, Ubuntu 7.0
@@ -195,30 +242,21 @@ mod imp {
     /// returns EAGAIN. MADV_POPULATE_WRITE is EINVAL on secretmem (no GUP). So
     /// touch every page from the kernel by reading /dev/zero into it: a failed
     /// fault there is just EFAULT. Pages are zero either way.
-    unsafe fn prefault(p: *mut u8, len: usize) -> io::Result<()> {
-        let path = c"/dev/zero";
-        let z = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if z < 0 {
-            return Err(io::Error::last_os_error());
-        }
+    unsafe fn prefault(zero: c_int, p: *mut u8, len: usize) -> io::Result<()> {
         let mut done = 0;
-        let r = loop {
-            if done == len {
-                break Ok(());
-            }
-            match unsafe { libc::read(z, p.add(done).cast(), len - done) } {
+        while done < len {
+            match unsafe { libc::read(zero, p.add(done).cast(), len - done) } {
                 n if n > 0 => done += n as usize,
-                0 => break Err(io::ErrorKind::UnexpectedEof.into()),
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 _ => {
                     let e = io::Error::last_os_error();
                     if e.kind() != io::ErrorKind::Interrupted {
-                        break Err(e);
+                        return Err(e);
                     }
                 }
             }
-        };
-        unsafe { libc::close(z) };
-        r
+        }
+        Ok(())
     }
 
     pub(super) unsafe fn unmap(m: &Mapping) {
@@ -228,7 +266,18 @@ mod imp {
     pub(super) fn tombstone(m: &Mapping) -> bool {
         // NOREPLACE: only fill the hole DONTFORK left; never replace anything.
         // SAFETY: only maps where nothing is mapped.
-        unsafe { placeholder(m.base.as_ptr(), m.len, MAP_FIXED_NOREPLACE | MAP_NORESERVE).is_ok() }
+        let at = m.base.as_ptr();
+        match unsafe { placeholder(at, m.len, MAP_FIXED_NOREPLACE | MAP_NORESERVE) } {
+            Ok(p) if p == at => true,
+            Ok(p) => {
+                // Before Linux 4.17 the flag is only a hint and the kernel may
+                // have put the placeholder elsewhere.
+                // SAFETY: p is the mapping just created.
+                unsafe { libc::munmap(p.cast(), m.len) };
+                false
+            }
+            Err(_) => false,
+        }
     }
 }
 

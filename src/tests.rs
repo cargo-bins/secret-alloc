@@ -430,7 +430,8 @@ mod linux {
         let st = in_child(|| unsafe {
             // As root, become nobody: a fresh per-user budget, and no CAP_IPC_LOCK
             // (older kernels let it bypass the limit).
-            if libc::geteuid() == 0 && libc::setresuid(65534, 65534, 65534) != 0 {
+            let fresh_user = libc::geteuid() == 0;
+            if fresh_user && libc::setresuid(65534, 65534, 65534) != 0 {
                 return 10;
             }
             let lim = libc::rlimit {
@@ -446,7 +447,9 @@ mod linux {
             };
             let fill = |v: &mut Vec<u8, &Pool>| v.resize(v.capacity(), PATTERN);
 
-            // memfd_secret only: at most 64 KiB worth, then Err (never SIGBUS).
+            // memfd_secret only: at most 64 KiB worth (four 16 KiB regions), then
+            // Err (never SIGBUS). With a fresh user budget, exactly four fit; as an
+            // ordinary user, other processes may already hold part of it.
             let pool = Pool::new(chunk.clone(), MemfdSecret::KINDS, BackingKind::MemfdSecret);
             let mut held = Vec::new();
             for _ in 0..16 {
@@ -458,7 +461,7 @@ mod linux {
                     Err(_) => break,
                 }
             }
-            if held.len() > 4 {
+            if held.len() > 4 || (fresh_user && held.len() != 4) {
                 return 12;
             }
             drop(held);
@@ -512,14 +515,19 @@ mod linux {
             if maps_perms(addr).as_deref() != Some("---p") {
                 return 24;
             }
-            // Must SIGSEGV: the range is PROT_NONE now.
-            unsafe { core::ptr::read_volatile(addr as *const u8) };
-            23
+            // Must SIGSEGV: the range is PROT_NONE now. Fault in a grandchild,
+            // so that a crash anywhere above cannot pass for this one. This also
+            // runs the reset path a second time (fork of a fork child).
+            let gc = in_child(|| {
+                unsafe { core::ptr::read_volatile(addr as *const u8) };
+                23
+            });
+            if !(libc::WIFSIGNALED(gc) && libc::WTERMSIG(gc) == libc::SIGSEGV) {
+                return 25;
+            }
+            0
         });
-        assert!(
-            libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGSEGV,
-            "child status {st:#x}"
-        );
+        assert_eq!(exit_code(st), 0);
         assert_eq!(&v[..], b"not a real secret, test pattern");
     }
 
@@ -539,24 +547,31 @@ mod linux {
     #[test]
     fn guard_pages_surround_regions() {
         let pg = plain().lock().page_size();
-        for guard in [true, false] {
+        let mut cases = vec![
+            (Plain::KINDS, BackingKind::Plain, true, "rw-p"),
+            (Plain::KINDS, BackingKind::Plain, false, "rw-p"),
+        ];
+        if memfd_secret_available() {
+            // The shared secretmem mapping sits between the private placeholders.
+            cases.push((MemfdSecret::KINDS, BackingKind::MemfdSecret, true, "rw-s"));
+        }
+        for (kinds, min, guard, perms) in cases {
             let pool = Pool::new(
                 PoolConfig {
                     chunk_bytes: Some(pg),
                     no_guard_pages: !guard,
                     ..Default::default()
                 },
-                Plain::KINDS,
-                BackingKind::Plain,
+                kinds,
+                min,
             );
             let v: Vec<u8, _> = Vec::with_capacity_in(pg, &pool);
             let (start, end) = (v.as_ptr().addr(), v.as_ptr().addr() + pg);
-            assert_eq!(maps_perms(start).as_deref(), Some("rw-p"));
+            assert_eq!(maps_perms(start).as_deref(), Some(perms));
+            // Without guards the neighbours are whatever the kernel put there.
             if guard {
                 assert_eq!(maps_perms(start - 1).as_deref(), Some("---p"));
                 assert_eq!(maps_perms(end).as_deref(), Some("---p"));
-            } else {
-                assert_ne!(maps_perms(start - 1).as_deref(), Some("---p"));
             }
         }
     }

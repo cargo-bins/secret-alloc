@@ -38,7 +38,6 @@ struct Span {
     /// needed to add or remove, so `deallocate` never allocates).
     prev: u32,
     next: u32,
-    listed: bool,
 }
 
 const NONE: u32 = u32::MAX;
@@ -56,8 +55,8 @@ enum Loc {
         span: u32,
         slot: u32,
     },
+    /// `pages` whole pages starting at page `page` of the block's region.
     Run {
-        region: usize,
         page: usize,
         pages: usize,
     },
@@ -156,6 +155,9 @@ impl Inner {
         let len = pages.checked_mul(self.page).ok_or(AllocError)?;
         u32::try_from(pages).map_err(|_| AllocError)?;
         self.regions.try_reserve(1).map_err(|_| AllocError)?;
+        // reset_after_fork moves every region into `dead` and must not allocate.
+        let dead_needed = self.regions.len() + 1;
+        self.dead.try_reserve(dead_needed).map_err(|_| AllocError)?;
         let mut page_meta = Vec::new();
         page_meta.try_reserve_exact(pages).map_err(|_| AllocError)?;
         page_meta.resize(pages, Page::Free);
@@ -192,11 +194,14 @@ impl Inner {
                     });
                     return Ok(self.regions.len() - 1);
                 }
-                // ENOSYS: old kernel, secretmem.enable=0 or unsupported arch; EPERM: seccomp.
+                // Unsupported: ENOSYS (old kernel, secretmem.enable=0 or unsupported
+                // arch) or no /dev/zero to prefault with; EPERM: seccomp.
                 // Memlock exhaustion (EAGAIN at mmap, or EFAULT while prefaulting on
                 // newer kernels) is retried next time.
                 Err(e) if kind == BackingKind::MemfdSecret => {
-                    if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
+                    if e.kind() == std::io::ErrorKind::Unsupported
+                        || e.raw_os_error() == Some(libc::EPERM)
+                    {
                         self.memfd_unsupported = true;
                     }
                 }
@@ -254,7 +259,7 @@ impl Inner {
     fn list_push(&mut self, class: usize, sid: u32) {
         let head = self.partial[class];
         let span = &mut self.spans[sid as usize];
-        (span.prev, span.next, span.listed) = (NONE, head, true);
+        (span.prev, span.next) = (NONE, head);
         if head != NONE {
             self.spans[head as usize].prev = sid;
         }
@@ -264,7 +269,7 @@ impl Inner {
     fn list_remove(&mut self, class: usize, sid: u32) {
         let span = &mut self.spans[sid as usize];
         let (prev, next) = (span.prev, span.next);
-        (span.prev, span.next, span.listed) = (NONE, NONE, false);
+        (span.prev, span.next) = (NONE, NONE);
         match prev {
             NONE => self.partial[class] = next,
             p => self.spans[p as usize].next = next,
@@ -326,7 +331,6 @@ impl Inner {
             bits,
             prev: NONE,
             next: NONE,
-            listed: false,
         };
         let sid = match self.free_spans.pop() {
             Some(s) => {
@@ -378,7 +382,6 @@ impl Inner {
                 off,
                 cap: n as usize * self.page,
                 loc: Loc::Run {
-                    region,
                     page,
                     pages: n as usize,
                 },
@@ -405,16 +408,15 @@ impl Inner {
         wipe(self.at(b.region, b.off).as_ptr(), b.cap);
         match b.loc {
             Loc::Small { span: sid, slot } => {
+                let page = self.page;
                 let span = &mut self.spans[sid as usize];
+                // Full spans are not in the list (alloc_small takes them out).
+                let was_full = span.used == span.slots(page);
                 span.bits[slot as usize / 64] &= !(1 << (slot % 64));
                 span.used -= 1;
-                let (class, empty, listed) = (
-                    (span.shift - MIN_SHIFT) as usize,
-                    span.used == 0,
-                    span.listed,
-                );
+                let (class, empty) = ((span.shift - MIN_SHIFT) as usize, span.used == 0);
                 let only = self.partial[class] == sid && span.next == NONE;
-                if !listed {
+                if was_full {
                     self.list_push(class, sid);
                 } else if empty && !only {
                     // Every slot is zero, so the page goes back to the page heap
@@ -428,12 +430,8 @@ impl Inner {
                     self.free_spans.push(sid);
                 }
             }
-            Loc::Run {
-                region,
-                page,
-                pages,
-            } => {
-                self.regions[region].pages[page..page + pages].fill(Page::Free);
+            Loc::Run { page, pages } => {
+                self.regions[b.region].pages[page..page + pages].fill(Page::Free);
             }
         }
     }
@@ -473,14 +471,9 @@ impl Inner {
                 return Ok(slice(self.at(b.region, b.off), b.cap));
             }
             // A run can extend into free pages right after it; those are already zero.
-            if let Loc::Run {
-                region,
-                page,
-                pages,
-            } = b.loc
-            {
+            if let Loc::Run { page, pages } = b.loc {
                 let need = new.size().div_ceil(self.page);
-                let meta = &mut self.regions[region].pages;
+                let meta = &mut self.regions[b.region].pages;
                 if page + need <= meta.len()
                     && meta[page + pages..page + need]
                         .iter()
@@ -520,14 +513,10 @@ impl Inner {
         );
         match b.loc {
             Loc::Small { .. } => Ok(slice(self.at(b.region, b.off), b.cap)),
-            Loc::Run {
-                region,
-                page,
-                pages,
-            } => {
+            Loc::Run { page, pages } => {
                 // Trailing whole pages are zero now: give them back.
                 let keep = new.size().div_ceil(self.page);
-                let meta = &mut self.regions[region].pages;
+                let meta = &mut self.regions[b.region].pages;
                 meta[page] = Page::Head(keep as u32);
                 meta[page + keep..page + pages].fill(Page::Free);
                 Ok(slice(self.at(b.region, b.off), keep * self.page))
@@ -596,12 +585,8 @@ impl Inner {
             // If this fails, map_region refuses new regions that overlap.
             r.map.tombstone();
         }
-        if self.dead.is_empty() {
-            core::mem::swap(&mut self.dead, &mut self.regions);
-        } else {
-            // Only after a fork in a fork child: may allocate.
-            self.dead.append(&mut self.regions);
-        }
+        // Capacity was reserved in map_region: no allocation here.
+        self.dead.append(&mut self.regions);
         core::mem::forget(core::mem::take(&mut self.spans));
         self.free_spans.clear();
         self.partial.fill(NONE);
