@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 repository = "https://github.com/cargo-bins/secret-alloc"
+license = "MIT OR Apache-2.0"
 description = "Prototype: process-wide secret memory pool behind a ZST Allocator"
 
 [dependencies]
