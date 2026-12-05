@@ -528,7 +528,12 @@ mod linux {
                 23
             });
             if !(libc::WIFSIGNALED(gc) && libc::WTERMSIG(gc) == libc::SIGSEGV) {
-                return 25;
+                // Pass the grandchild's own code through (e.g. 26) so the failure says which.
+                return if libc::WIFEXITED(gc) {
+                    libc::WEXITSTATUS(gc)
+                } else {
+                    25
+                };
             }
             0
         });
