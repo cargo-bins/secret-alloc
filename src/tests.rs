@@ -1,0 +1,509 @@
+use super::*;
+use crate::pool::Pool;
+
+/// Test data only; never a real secret.
+const PATTERN: u8 = 0xA5;
+
+fn degrade() -> PoolConfig {
+    PoolConfig {
+        min_backing: Some(BackingKind::Plain),
+        ..Default::default()
+    }
+}
+
+fn auto(cfg: PoolConfig) -> Pool {
+    Pool::new(cfg, Auto::KINDS, Auto::DEFAULT_MIN)
+}
+
+fn zero(pool: &Pool, addr: usize, len: usize) -> bool {
+    pool.lock()
+        .peek(addr, len)
+        .expect("inside pool")
+        .iter()
+        .all(|b| *b == 0)
+}
+
+#[test]
+fn allocate_zeroed_and_reuse_is_zero() {
+    let pool = auto(degrade());
+    for size in [1, 16, 17, 100, 2048, 4096, 10_000] {
+        let l = Layout::from_size_align(size, 8).unwrap();
+        let p = pool.allocate_zeroed(l).unwrap();
+        assert!(p.len() >= size);
+        unsafe {
+            assert!(p.as_ref().iter().all(|b| *b == 0));
+            // Dirty the whole returned slice (including excess), free, take it again.
+            p.cast::<u8>().as_ptr().write_bytes(PATTERN, p.len());
+            pool.deallocate(p.cast(), l);
+        }
+        let q = pool.allocate(l).unwrap();
+        assert_eq!(q.cast::<u8>(), p.cast::<u8>(), "same slot reused");
+        unsafe {
+            assert!(
+                q.as_ref().iter().all(|b| *b == 0),
+                "free block was not zero (size {size})"
+            );
+            pool.deallocate(q.cast(), l);
+        }
+    }
+    assert!(pool.lock().all_free_memory_zero());
+}
+
+#[test]
+fn dealloc_wipes_whole_slot_not_just_layout() {
+    let pool = auto(degrade());
+    let l = Layout::from_size_align(20, 1).unwrap();
+    let p = pool.allocate(l).unwrap();
+    assert_eq!(p.len(), 32);
+    let addr = p.cast::<u8>().addr().get();
+    unsafe {
+        p.cast::<u8>().as_ptr().write_bytes(PATTERN, 32);
+        pool.deallocate(p.cast(), l);
+    }
+    assert!(zero(&pool, addr, 32));
+}
+
+#[test]
+fn vec_growth_leaves_no_copies() {
+    let pool = auto(degrade());
+    let mut v: Vec<u8, _> = Vec::new_in(&pool);
+    let mut moves = 0;
+    let mut last = (v.as_ptr().addr(), v.capacity());
+    for i in 0..20_000u32 {
+        v.push(PATTERN ^ i as u8);
+        let now = (v.as_ptr().addr(), v.capacity());
+        if now.0 != last.0 && last.1 != 0 {
+            moves += 1;
+            // The old block (whole slot/run) must be zero right after the move.
+            let cap = last.1.next_power_of_two().max(16);
+            let pg = pool.lock().page_size();
+            let span = if cap <= pg / 2 {
+                cap
+            } else {
+                last.1.div_ceil(pg) * pg
+            };
+            assert!(
+                zero(&pool, last.0, span),
+                "old block at move {moves} not wiped"
+            );
+        }
+        last = now;
+    }
+    assert!(moves >= 3, "expected several moves, got {moves}");
+    drop(v);
+    assert!(pool.lock().all_free_memory_zero());
+}
+
+#[test]
+fn large_runs_grow_in_place_when_followed_by_free_pages() {
+    let pool = auto(degrade());
+    let pg = pool.lock().page_size();
+    let mut v: Vec<u8, _> = Vec::with_capacity_in(2 * pg, &pool);
+    let p0 = v.as_ptr();
+    v.resize(2 * pg, PATTERN);
+    v.reserve_exact(2 * pg); // 4 pages, next pages in the 64 KiB region are free
+    assert_eq!(v.as_ptr(), p0, "run should have been extended in place");
+    assert!(v.iter().all(|b| *b == PATTERN));
+}
+
+#[test]
+fn shrink_wipes_tail_and_returns_pages() {
+    let pool = auto(degrade());
+    let pg = pool.lock().page_size();
+
+    // Small slot: pointer kept, tail zeroed.
+    let mut v: Vec<u8, _> = Vec::with_capacity_in(64, &pool);
+    v.resize(64, PATTERN);
+    let p = v.as_ptr().addr();
+    v.truncate(10);
+    v.shrink_to_fit();
+    assert_eq!(v.as_ptr().addr(), p);
+    assert!(zero(&pool, p + 10, 54));
+    assert!(v.iter().all(|b| *b == PATTERN));
+
+    // Run: trailing pages are zeroed and given back.
+    let mut w: Vec<u8, _> = Vec::with_capacity_in(4 * pg, &pool);
+    w.resize(4 * pg, PATTERN);
+    let q = w.as_ptr().addr();
+    let before = pool.lock().stats().free_pages;
+    w.truncate(pg + 1);
+    w.shrink_to_fit();
+    assert_eq!(w.as_ptr().addr(), q);
+    assert_eq!(pool.lock().stats().free_pages, before + 2);
+    assert!(zero(&pool, q + pg + 1, 3 * pg - 1));
+
+    // shrink to zero frees.
+    w.clear();
+    w.shrink_to_fit();
+    assert!(zero(&pool, q, pg));
+}
+
+#[test]
+fn shrink_with_stricter_alignment_moves() {
+    let pool = auto(degrade());
+    // 64-byte slots are 64-aligned; ask for 32 bytes at 128 alignment.
+    let old = Layout::from_size_align(64, 8).unwrap();
+    let new = Layout::from_size_align(32, 128).unwrap();
+    let mut seen_unaligned = false;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let p = pool.allocate(old).unwrap();
+        if !p.cast::<u8>().addr().get().is_multiple_of(128) {
+            seen_unaligned = true;
+            unsafe {
+                p.cast::<u8>().as_ptr().write_bytes(PATTERN, 64);
+                let q = pool.shrink(p.cast(), old, new).unwrap();
+                assert_eq!(q.cast::<u8>().addr().get() % 128, 0);
+                assert!(q.as_ref()[..32].iter().all(|b| *b == PATTERN));
+                assert!(zero(&pool, p.cast::<u8>().addr().get(), 64));
+                pool.deallocate(q.cast(), new);
+            }
+        } else {
+            held.push(p);
+        }
+    }
+    assert!(seen_unaligned);
+    for p in held {
+        unsafe { pool.deallocate(p.cast(), old) };
+    }
+    assert!(pool.lock().all_free_memory_zero());
+}
+
+#[test]
+fn alignment_limits_and_zero_size() {
+    let pool = auto(degrade());
+    let pg = pool.lock().page_size();
+    let a = pool
+        .allocate(Layout::from_size_align(8, pg).unwrap())
+        .unwrap();
+    assert_eq!(a.cast::<u8>().addr().get() % pg, 0);
+    assert!(
+        pool.allocate(Layout::from_size_align(8, 2 * pg).unwrap())
+            .is_err()
+    );
+    let z = pool
+        .allocate(Layout::from_size_align(0, 64).unwrap())
+        .unwrap();
+    assert_eq!(z.len(), 0);
+    unsafe {
+        pool.deallocate(z.cast(), Layout::from_size_align(0, 64).unwrap());
+        pool.deallocate(a.cast(), Layout::from_size_align(8, pg).unwrap());
+    }
+    assert_eq!(pool.lock().stats().foreign_frees, 0);
+}
+
+#[test]
+fn box_drop_wipes() {
+    let pool = auto(degrade());
+    let b = Box::new_in([PATTERN; 48], &pool);
+    let addr = (&raw const *b).addr();
+    drop(b);
+    assert!(zero(&pool, addr, 64));
+}
+
+#[test]
+fn double_free_is_counted_not_fatal() {
+    let pool = auto(degrade());
+    let l = Layout::new::<u64>();
+    let p = pool.allocate(l).unwrap();
+    unsafe {
+        pool.deallocate(p.cast(), l);
+        pool.deallocate(p.cast(), l);
+    }
+    assert_eq!(pool.lock().stats().foreign_frees, 1);
+}
+
+#[test]
+fn stress_threads_keep_invariant() {
+    let pool = auto(degrade());
+    let threads = if cfg!(miri) { 2 } else { 8 };
+    let iters = if cfg!(miri) { 60 } else { 3000 };
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let pool = &pool;
+            s.spawn(move || {
+                let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ t;
+                let mut live: Vec<Vec<u8, &Pool>> = Vec::new();
+                for _ in 0..iters {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    match rng % 4 {
+                        0 | 1 => {
+                            let n = (rng >> 8) as usize % 9000 + 1;
+                            let mut v = Vec::with_capacity_in(n / 2 + 1, pool);
+                            v.resize(n, PATTERN);
+                            live.push(v);
+                        }
+                        2 if !live.is_empty() => {
+                            let i = (rng >> 16) as usize % live.len();
+                            let v = &mut live[i];
+                            assert!(v.iter().all(|b| *b == PATTERN));
+                            v.truncate(v.len() / 3);
+                            v.shrink_to_fit();
+                        }
+                        _ if !live.is_empty() => {
+                            let i = (rng >> 16) as usize % live.len();
+                            live.swap_remove(i);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    let s = pool.lock().stats();
+    assert_eq!((s.small_blocks, s.runs, s.foreign_frees), (0, 0, 0));
+    assert!(pool.lock().all_free_memory_zero());
+}
+
+#[test]
+fn try_helpers_do_not_abort() {
+    let cfg = PoolConfig {
+        simulate_no_memfd_secret: true,
+        simulate_no_mlock: true,
+        ..Default::default()
+    };
+    let pool = auto(cfg);
+    assert!(try_vec_with_capacity::<u8, _>(10, &pool).is_err());
+    let mut v: Vec<u8, _> = Vec::new_in(&pool);
+    assert!(v.try_push(1u8).is_err());
+    assert!(v.try_extend_from_slice(&[1, 2, 3]).is_err());
+    assert!(try_box_in(5u32, &pool).is_err());
+}
+
+// ---------- real backings (Linux only) ----------
+
+#[cfg(all(target_os = "linux", not(miri)))]
+mod linux {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Kernels before 6.5 (or with `secretmem.enable=0`, or under seccomp) have no memfd_secret.
+    fn memfd_secret_available() -> bool {
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC) };
+        if fd < 0 {
+            eprintln!("memfd_secret unavailable, skipping");
+            return false;
+        }
+        unsafe { libc::close(fd as i32) };
+        true
+    }
+
+    #[test]
+    fn backing_levels_by_simulation() {
+        let kinds = |cfg: PoolConfig| {
+            let pool = auto(cfg);
+            let r = pool.allocate(Layout::new::<u64>()).map(|p| unsafe {
+                pool.deallocate(p.cast(), Layout::new::<u64>());
+            });
+            (r.is_ok(), pool.lock().backing_kind())
+        };
+        let base = PoolConfig::default();
+        let no_memfd = PoolConfig {
+            simulate_no_memfd_secret: true,
+            ..base.clone()
+        };
+        let none = PoolConfig {
+            simulate_no_mlock: true,
+            ..no_memfd.clone()
+        };
+        assert_eq!(kinds(no_memfd), (true, Some(BackingKind::Mlocked)));
+        assert_eq!(kinds(none.clone()), (false, None));
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let degrade = PoolConfig {
+            min_backing: Some(BackingKind::Plain),
+            on_degrade: Some(|k| {
+                assert_eq!(k, BackingKind::Plain);
+                CALLS.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..none
+        };
+        assert_eq!(kinds(degrade), (true, Some(BackingKind::Plain)));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn fixed_backends_never_fall_back() {
+        let only = |kinds: &'static [BackingKind], cfg: PoolConfig| {
+            let pool = Pool::new(cfg, kinds, kinds[0]);
+            let ok = try_vec_with_capacity::<u8, _>(8, &pool).is_ok();
+            (ok, pool.lock().backing_kind())
+        };
+        let no_mlock = PoolConfig {
+            simulate_no_mlock: true,
+            ..Default::default()
+        };
+        let no_memfd = PoolConfig {
+            simulate_no_memfd_secret: true,
+            ..Default::default()
+        };
+        assert_eq!(only(Mlocked::KINDS, no_mlock), (false, None));
+        assert_eq!(only(MemfdSecret::KINDS, no_memfd), (false, None));
+        assert_eq!(
+            only(Plain::KINDS, PoolConfig::default()),
+            (true, Some(BackingKind::Plain))
+        );
+        // min_backing: Auto restricted to memfd_secret behaves like MemfdSecret.
+        let strict = PoolConfig {
+            min_backing: Some(BackingKind::MemfdSecret),
+            simulate_no_memfd_secret: true,
+            ..Default::default()
+        };
+        assert_eq!(only(Auto::KINDS, strict), (false, None));
+    }
+
+    #[test]
+    fn global_pools_are_separate_per_backend() {
+        if !memfd_secret_available() {
+            return;
+        }
+        let a: SecretBytes<MemfdSecret> = try_bytes_from(b"test pattern").unwrap();
+        let b: SecretBytes<Plain> = try_bytes_from(b"test pattern").unwrap();
+        assert_eq!(MemfdSecret::backing_kind(), Some(BackingKind::MemfdSecret));
+        assert_eq!(Plain::backing_kind(), Some(BackingKind::Plain));
+        assert!(
+            MemfdSecret::stats().memfd_secret_bytes > 0 && MemfdSecret::stats().plain_bytes == 0
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn memfd_secret_is_used_when_available() {
+        let pool = auto(PoolConfig::default());
+        let v = try_vec_with_capacity::<u8, _>(100, &pool).unwrap();
+        let kind = pool.lock().backing_kind();
+        eprintln!("first backing here: {kind:?}");
+        assert!(matches!(
+            kind,
+            Some(BackingKind::MemfdSecret | BackingKind::Mlocked)
+        ));
+        drop(v);
+    }
+
+    /// Run `f` in a forked child; return its wait status.
+    fn in_child(f: impl FnOnce() -> i32) -> i32 {
+        unsafe {
+            match libc::fork() {
+                0 => libc::_exit(f()),
+                pid => {
+                    let mut st = 0;
+                    assert_eq!(libc::waitpid(pid, &mut st, 0), pid);
+                    st
+                }
+            }
+        }
+    }
+
+    fn exit_code(st: i32) -> i32 {
+        assert!(libc::WIFEXITED(st), "child died: status {st:#x}");
+        libc::WEXITSTATUS(st)
+    }
+
+    /// Real RLIMIT_MEMLOCK exhaustion: first region fits (memfd_secret),
+    /// the second does not, so FailClosed errors and Degrade goes Plain.
+    #[test]
+    fn memlock_exhaustion_falls_back() {
+        if !memfd_secret_available() {
+            return;
+        }
+        let st = in_child(|| unsafe {
+            if libc::geteuid() == 0 && libc::setresuid(65534, 65534, 65534) != 0 {
+                return 10; // dropping root also drops CAP_IPC_LOCK
+            }
+            let lim = libc::rlimit {
+                rlim_cur: 64 * 1024,
+                rlim_max: 64 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
+                return 11;
+            }
+            let chunk = PoolConfig {
+                chunk_bytes: Some(48 * 1024),
+                ..Default::default()
+            };
+            for (min_backing, want_second) in [
+                (None, None),
+                (Some(BackingKind::Plain), Some(BackingKind::Plain)),
+            ] {
+                let pool = auto(PoolConfig {
+                    min_backing,
+                    ..chunk.clone()
+                });
+                let a = Vec::<u8, _>::with_capacity_in(40 * 1024, &pool);
+                if pool.lock().backing_kind() != Some(BackingKind::MemfdSecret) {
+                    return 12;
+                }
+                let b = try_vec_with_capacity::<u8, _>(40 * 1024, &pool);
+                let got = b.as_ref().ok().and(pool.lock().backing_kind());
+                if got != want_second {
+                    return 13;
+                }
+                drop((a, b));
+            }
+            0
+        });
+        assert_eq!(exit_code(st), 0);
+    }
+
+    /// Child: pool is reset, inherited pointers fault, freeing them is a no-op,
+    /// new allocations work. Parent: data intact.
+    #[test]
+    fn fork_resets_pool_and_fences_parent_memory() {
+        let mut v: SecretBytes = Vec::with_capacity_in(64, SecretAlloc::new());
+        v.extend_from_slice(b"not a real secret, test pattern");
+        let addr = v.as_ptr().addr();
+        let st = in_child(|| {
+            let s = Auto::stats();
+            if s.regions != 0 || s.dead_bytes == 0 {
+                return 20;
+            }
+            let w = std::mem::replace(&mut v, Vec::new_in(SecretAlloc::new())); // no Default for Vec<T, A>; dropping inherited memory is a no-op
+            drop(w);
+            if Auto::stats().foreign_frees != 0 {
+                return 21;
+            }
+            let mut n: SecretBytes = Vec::new_in(SecretAlloc::new());
+            n.extend_from_slice(b"child");
+            if n.as_ptr().addr() == addr {
+                return 22; // fenced address must not be reused
+            }
+            // The old range must be held by a PROT_NONE placeholder, not just a hole.
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+            let fenced = maps.lines().any(|l| {
+                let (range, rest) = l.split_once(' ').unwrap_or_default();
+                let (s, e) = range.split_once('-').unwrap_or_default();
+                let (s, e) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16));
+                matches!((s, e), (Ok(s), Ok(e)) if s <= addr && addr < e)
+                    && rest.starts_with("---p")
+            });
+            if !fenced {
+                return 24;
+            }
+            // Must SIGSEGV: the range is PROT_NONE now.
+            unsafe { core::ptr::read_volatile(addr as *const u8) };
+            23
+        });
+        assert!(
+            libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGSEGV,
+            "child status {st:#x}"
+        );
+        assert_eq!(&v[..], b"not a real secret, test pattern");
+    }
+
+    #[test]
+    fn guard_pages_fault() {
+        let pool = auto(PoolConfig {
+            chunk_bytes: Some(4096),
+            ..Default::default()
+        });
+        let pg = pool.lock().page_size();
+        let v: Vec<u8, _> = Vec::with_capacity_in(pg, &pool);
+        let end = v.as_ptr().addr() + pg;
+        let st = in_child(|| unsafe {
+            core::ptr::read_volatile(end as *const u8);
+            0
+        });
+        assert!(libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGSEGV);
+    }
+}

@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal -c clippy,rustfmt && rustup default 1.100
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: uname -r && ulimit -l
+      - run: cargo test
+      - name: Test as root (exercises dropping CAP_IPC_LOCK in the memlock test)
+        run: |
+          bin=$(cargo test --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | head -n1)
+          sudo "$bin"
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal -c miri,rust-src && rustup default nightly
+      - run: cargo miri test
