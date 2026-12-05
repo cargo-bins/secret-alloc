@@ -4,11 +4,10 @@ use crate::pool::Pool;
 /// Test data only; never a real secret.
 const PATTERN: u8 = 0xA5;
 
-fn degrade() -> PoolConfig {
-    PoolConfig {
-        min_backing: Some(BackingKind::Plain),
-        ..Default::default()
-    }
+/// Pool-logic tests use ordinary pages: on newer kernels memfd_secret is
+/// charged per user, and parallel tests would eat each other's budget.
+fn plain() -> Pool {
+    Pool::new(PoolConfig::default(), Plain::KINDS, Plain::DEFAULT_MIN)
 }
 
 fn auto(cfg: PoolConfig) -> Pool {
@@ -25,7 +24,7 @@ fn zero(pool: &Pool, addr: usize, len: usize) -> bool {
 
 #[test]
 fn allocate_zeroed_and_reuse_is_zero() {
-    let pool = auto(degrade());
+    let pool = plain();
     for size in [1, 16, 17, 100, 2048, 4096, 10_000] {
         let l = Layout::from_size_align(size, 8).unwrap();
         let p = pool.allocate_zeroed(l).unwrap();
@@ -51,7 +50,7 @@ fn allocate_zeroed_and_reuse_is_zero() {
 
 #[test]
 fn dealloc_wipes_whole_slot_not_just_layout() {
-    let pool = auto(degrade());
+    let pool = plain();
     let l = Layout::from_size_align(20, 1).unwrap();
     let p = pool.allocate(l).unwrap();
     assert_eq!(p.len(), 32);
@@ -65,7 +64,7 @@ fn dealloc_wipes_whole_slot_not_just_layout() {
 
 #[test]
 fn vec_growth_leaves_no_copies() {
-    let pool = auto(degrade());
+    let pool = plain();
     let mut v: Vec<u8, _> = Vec::new_in(&pool);
     let mut moves = 0;
     let mut last = (v.as_ptr().addr(), v.capacity());
@@ -96,7 +95,7 @@ fn vec_growth_leaves_no_copies() {
 
 #[test]
 fn large_runs_grow_in_place_when_followed_by_free_pages() {
-    let pool = auto(degrade());
+    let pool = plain();
     let pg = pool.lock().page_size();
     let mut v: Vec<u8, _> = Vec::with_capacity_in(2 * pg, &pool);
     let p0 = v.as_ptr();
@@ -108,7 +107,7 @@ fn large_runs_grow_in_place_when_followed_by_free_pages() {
 
 #[test]
 fn shrink_wipes_tail_and_returns_pages() {
-    let pool = auto(degrade());
+    let pool = plain();
     let pg = pool.lock().page_size();
 
     // Small slot: pointer kept, tail zeroed.
@@ -140,7 +139,7 @@ fn shrink_wipes_tail_and_returns_pages() {
 
 #[test]
 fn shrink_with_stricter_alignment_moves() {
-    let pool = auto(degrade());
+    let pool = plain();
     // 64-byte slots are 64-aligned; ask for 32 bytes at 128 alignment.
     let old = Layout::from_size_align(64, 8).unwrap();
     let new = Layout::from_size_align(32, 128).unwrap();
@@ -171,7 +170,7 @@ fn shrink_with_stricter_alignment_moves() {
 
 #[test]
 fn alignment_limits_and_zero_size() {
-    let pool = auto(degrade());
+    let pool = plain();
     let pg = pool.lock().page_size();
     let a = pool
         .allocate(Layout::from_size_align(8, pg).unwrap())
@@ -194,7 +193,7 @@ fn alignment_limits_and_zero_size() {
 
 #[test]
 fn box_drop_wipes() {
-    let pool = auto(degrade());
+    let pool = plain();
     let b = Box::new_in([PATTERN; 48], &pool);
     let addr = (&raw const *b).addr();
     drop(b);
@@ -202,8 +201,29 @@ fn box_drop_wipes() {
 }
 
 #[test]
+fn small_alloc_free_loop_keeps_one_span() {
+    let pool = plain();
+    let l = Layout::new::<[u8; 32]>();
+    for _ in 0..100 {
+        let p = pool.allocate(l).unwrap();
+        unsafe { pool.deallocate(p.cast(), l) };
+    }
+    let s = pool.lock().stats();
+    assert_eq!((s.span_pages, s.small_blocks), (1, 0));
+    // A second span empties out: it goes back, the first stays.
+    let slots = pool.lock().page_size() / 32;
+    let ps: Vec<_> = (0..slots + 1).map(|_| pool.allocate(l).unwrap()).collect();
+    assert_eq!(pool.lock().stats().span_pages, 2);
+    for p in ps {
+        unsafe { pool.deallocate(p.cast(), l) };
+    }
+    assert_eq!(pool.lock().stats().span_pages, 1);
+    assert!(pool.lock().all_free_memory_zero());
+}
+
+#[test]
 fn double_free_is_counted_not_fatal() {
-    let pool = auto(degrade());
+    let pool = plain();
     let l = Layout::new::<u64>();
     let p = pool.allocate(l).unwrap();
     unsafe {
@@ -215,7 +235,7 @@ fn double_free_is_counted_not_fatal() {
 
 #[test]
 fn stress_threads_keep_invariant() {
-    let pool = auto(degrade());
+    let pool = plain();
     let threads = if cfg!(miri) { 2 } else { 8 };
     let iters = if cfg!(miri) { 60 } else { 3000 };
     std::thread::scope(|s| {
@@ -370,14 +390,12 @@ mod linux {
 
     #[test]
     fn memfd_secret_is_used_when_available() {
+        if !memfd_secret_available() {
+            return;
+        }
         let pool = auto(PoolConfig::default());
         let v = try_vec_with_capacity::<u8, _>(100, &pool).unwrap();
-        let kind = pool.lock().backing_kind();
-        eprintln!("first backing here: {kind:?}");
-        assert!(matches!(
-            kind,
-            Some(BackingKind::MemfdSecret | BackingKind::Mlocked)
-        ));
+        assert_eq!(pool.lock().backing_kind(), Some(BackingKind::MemfdSecret));
         drop(v);
     }
 
@@ -400,16 +418,20 @@ mod linux {
         libc::WEXITSTATUS(st)
     }
 
-    /// Real RLIMIT_MEMLOCK exhaustion: first region fits (memfd_secret),
-    /// the second does not, so FailClosed errors and Degrade goes Plain.
+    /// Real RLIMIT_MEMLOCK exhaustion. Older kernels refuse the mmap (EAGAIN);
+    /// newer ones (7.3+, backports) charge pages per user at first touch and
+    /// SIGBUS past the limit, which the prefault turns into a failed mapping.
+    /// Either way: allocations fail or fall back, and nothing gets SIGBUS.
     #[test]
-    fn memlock_exhaustion_falls_back() {
+    fn memlock_exhaustion_never_sigbus() {
         if !memfd_secret_available() {
             return;
         }
         let st = in_child(|| unsafe {
+            // As root, become nobody: a fresh per-user budget, and no CAP_IPC_LOCK
+            // (older kernels let it bypass the limit).
             if libc::geteuid() == 0 && libc::setresuid(65534, 65534, 65534) != 0 {
-                return 10; // dropping root also drops CAP_IPC_LOCK
+                return 10;
             }
             let lim = libc::rlimit {
                 rlim_cur: 64 * 1024,
@@ -419,27 +441,44 @@ mod linux {
                 return 11;
             }
             let chunk = PoolConfig {
-                chunk_bytes: Some(48 * 1024),
+                chunk_bytes: Some(16 * 1024),
                 ..Default::default()
             };
-            for (min_backing, want_second) in [
-                (None, None),
-                (Some(BackingKind::Plain), Some(BackingKind::Plain)),
-            ] {
-                let pool = auto(PoolConfig {
-                    min_backing,
-                    ..chunk.clone()
-                });
-                let a = Vec::<u8, _>::with_capacity_in(40 * 1024, &pool);
-                if pool.lock().backing_kind() != Some(BackingKind::MemfdSecret) {
-                    return 12;
+            let fill = |v: &mut Vec<u8, &Pool>| v.resize(v.capacity(), PATTERN);
+
+            // memfd_secret only: at most 64 KiB worth, then Err (never SIGBUS).
+            let pool = Pool::new(chunk.clone(), MemfdSecret::KINDS, BackingKind::MemfdSecret);
+            let mut held = Vec::new();
+            for _ in 0..16 {
+                match try_vec_with_capacity::<u8, _>(12 * 1024, &pool) {
+                    Ok(mut v) => {
+                        fill(&mut v);
+                        held.push(v);
+                    }
+                    Err(_) => break,
                 }
-                let b = try_vec_with_capacity::<u8, _>(40 * 1024, &pool);
-                let got = b.as_ref().ok().and(pool.lock().backing_kind());
-                if got != want_second {
+            }
+            if held.len() > 4 {
+                return 12;
+            }
+            drop(held);
+            drop(pool);
+
+            // Auto down to Plain: everything succeeds and is writable.
+            let pool = auto(PoolConfig {
+                min_backing: Some(BackingKind::Plain),
+                ..chunk
+            });
+            let mut held = Vec::new();
+            for _ in 0..16 {
+                let Ok(mut v) = try_vec_with_capacity::<u8, _>(12 * 1024, &pool) else {
                     return 13;
-                }
-                drop((a, b));
+                };
+                fill(&mut v);
+                held.push(v);
+            }
+            if pool.lock().backing_kind() != Some(BackingKind::Plain) {
+                return 14;
             }
             0
         });
@@ -458,7 +497,8 @@ mod linux {
             if s.regions != 0 || s.dead_bytes == 0 {
                 return 20;
             }
-            let w = std::mem::replace(&mut v, Vec::new_in(SecretAlloc::new())); // no Default for Vec<T, A>; dropping inherited memory is a no-op
+            // No Default for Vec<T, A>, so no mem::take. Dropping inherited memory is a no-op.
+            let w = std::mem::replace(&mut v, Vec::new_in(SecretAlloc::new()));
             drop(w);
             if Auto::stats().foreign_frees != 0 {
                 return 21;
@@ -469,15 +509,7 @@ mod linux {
                 return 22; // fenced address must not be reused
             }
             // The old range must be held by a PROT_NONE placeholder, not just a hole.
-            let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-            let fenced = maps.lines().any(|l| {
-                let (range, rest) = l.split_once(' ').unwrap_or_default();
-                let (s, e) = range.split_once('-').unwrap_or_default();
-                let (s, e) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16));
-                matches!((s, e), (Ok(s), Ok(e)) if s <= addr && addr < e)
-                    && rest.starts_with("---p")
-            });
-            if !fenced {
+            if maps_perms(addr).as_deref() != Some("---p") {
                 return 24;
             }
             // Must SIGSEGV: the range is PROT_NONE now.
@@ -491,19 +523,41 @@ mod linux {
         assert_eq!(&v[..], b"not a real secret, test pattern");
     }
 
+    fn maps_perms(addr: usize) -> Option<String> {
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        maps.lines().find_map(|l| {
+            let (range, rest) = l.split_once(' ')?;
+            let (s, e) = range.split_once('-')?;
+            let (s, e) = (
+                usize::from_str_radix(s, 16).ok()?,
+                usize::from_str_radix(e, 16).ok()?,
+            );
+            (s <= addr && addr < e).then(|| rest[..4].to_owned())
+        })
+    }
+
     #[test]
-    fn guard_pages_fault() {
-        let pool = auto(PoolConfig {
-            chunk_bytes: Some(4096),
-            ..Default::default()
-        });
-        let pg = pool.lock().page_size();
-        let v: Vec<u8, _> = Vec::with_capacity_in(pg, &pool);
-        let end = v.as_ptr().addr() + pg;
-        let st = in_child(|| unsafe {
-            core::ptr::read_volatile(end as *const u8);
-            0
-        });
-        assert!(libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGSEGV);
+    fn guard_pages_surround_regions() {
+        let pg = plain().lock().page_size();
+        for guard in [true, false] {
+            let pool = Pool::new(
+                PoolConfig {
+                    chunk_bytes: Some(pg),
+                    no_guard_pages: !guard,
+                    ..Default::default()
+                },
+                Plain::KINDS,
+                BackingKind::Plain,
+            );
+            let v: Vec<u8, _> = Vec::with_capacity_in(pg, &pool);
+            let (start, end) = (v.as_ptr().addr(), v.as_ptr().addr() + pg);
+            assert_eq!(maps_perms(start).as_deref(), Some("rw-p"));
+            if guard {
+                assert_eq!(maps_perms(start - 1).as_deref(), Some("---p"));
+                assert_eq!(maps_perms(end).as_deref(), Some("---p"));
+            } else {
+                assert_ne!(maps_perms(start - 1).as_deref(), Some("---p"));
+            }
+        }
     }
 }

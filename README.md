@@ -11,3 +11,8 @@ A Rust [`Allocator`](https://doc.rust-lang.org/std/alloc/trait.Allocator.html) f
 - pool pages are excluded from core dumps and are not inherited by `fork` children.
 
 Needs Rust 1.100 (stable `Allocator` trait).
+
+Notes:
+
+- A live `memfd_secret` mapping blocks hibernation, and pools keep their regions, so a process that used `memfd_secret` blocks hibernation until it exits.
+- Since Linux 7.3 (and stable backports) `memfd_secret` pages are charged to the user's `RLIMIT_MEMLOCK` when first touched, and an access past the limit is `SIGBUS`. The pool prefaults every region from the kernel side, so running out shows up as a failed allocation (or a fallback) instead.

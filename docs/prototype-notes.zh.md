@@ -6,6 +6,9 @@
 
 1. **memfd_secret 默认开启：Linux 6.5 起。** v6.4 `mm/secretmem.c` 是 `static bool secretmem_enable __ro_after_init;`，v6.5 是 `= 1`（commit b758fe6d "mm/secretmem: make it on by default"）。6.5+ 仍可用 `secretmem.enable=0` 关掉，此时 syscall 返回 ENOSYS；还需要 CONFIG_SECRETMEM 和支持 set_direct_map 的架构。
    - 实测（6.18）：`RLIMIT_MEMLOCK` 在 mmap 时检查（`mlock_future_ok`），超额返回 EAGAIN；nobody + 64 KiB 限额下 32 KiB 成功、1 MiB 失败。内核自己给 VMA 加 `VM_LOCKED | VM_DONTDUMP`。
+   - **新内核改了计费（2026-12-05 在 CI 上撞到）**：上游 7.3（commit 97d34aa65c29，CVE-2026-93243）起，memfd_secret 页在**第一次缺页时**按**用户**（`user_struct->locked_vm`，同一用户的所有进程共享）计入 `RLIMIT_MEMLOCK`，超额时那次访问直接 **SIGBUS**；mmap 不再检查、不再返回 EAGAIN，`CAP_IPC_LOCK`/root 也不再豁免，`VmLck` 里看不到。已 backport 到 Debian 6.1.192 / 6.12.113 和 GitHub runner 的 Ubuntu `7.0.0-1020-azure`。
+   - 对策：映射后先从 `/dev/zero` `read()` 进去把每页预缺页。内核态写入遇到计费失败只返回 EFAULT，不发信号；失败就 munmap（计费随 inode 释放）并退到下一级。`MADV_POPULATE_WRITE` 对 secretmem 返回 EINVAL（不支持 GUP），不能用。在 runner 上验证：64 KiB 限额下第二个 48 KiB 区域在 16 KiB 处 EFAULT，进程不死。
+   - 副作用：预缺页会占用同一用户其他进程也在用的额度；整块区域一次性计费。
 2. **`Vec::shrink_to_fit` 遇 `Err`：** `RawVecInner::shrink_to_fit` → `handle_error` → `handle_alloc_error`，默认 abort。`try_shrink_to_fit` / `try_shrink_to` 存在但 unstable（`vec_fallible_shrink`, #152350）。
    - 另外：`RawVec::set_ptr_and_cap` **忽略 allocator 返回的切片长度**，capacity 记的是请求值。所以返回整个 slot 对 Vec 没有收益，而 dealloc 时 layout 常小于 slot，"整 slot 清零"是必须的。
 3. **1.100 的 `Allocator` trait 与笔记一致**：六个方法、`&A`/`&mut A` impl、`Box::new_in`、`Box::from_raw_in`、`Vec::new_in`/`with_capacity_in`/`from_raw_parts_in` 都是 `stable(since = "1.100.0")`。`GlobalAllocator`/`AllocatorClone`/`StaticAllocator`（core）和 `AllocatorNightly`（alloc）在 `allocator_ext` #163177 下。`Box::try_new_in`、`Vec::try_with_capacity_in` 也还在 `allocator_ext`。
@@ -42,6 +45,16 @@
   - `MemfdSecret`、`Mlocked`、`Plain`：只用这一种，拿不到就 `AllocError`。
 - fork handler 按固定顺序锁住所有已初始化的池。
 - 代价：`SecretAlloc` 不再是 unit struct，值要写成 `SecretAlloc::new()` / `SecretAlloc::default()`。
+
+## review（6203634832）后的改动
+
+- 映射过程不再在预留区里留空洞：匿名页用 `mprotect` 把占位改成可写（失败时什么都不变）再 `mlock`；memfd_secret 先映射到内核选的地址、预缺页，再 `mremap(MAYMOVE|FIXED)` 一步盖到占位上。
+- fork：prepare/parent/child 不再分配内存（guard 存在静态里，由创建锁保护）；创建池时持有一把全局创建锁，prepare 先拿它，所以不会漏掉正在创建的池；`pthread_atfork` 失败时池拒绝映射、`init` 返回 `AtFork`。child 里元数据只移动或泄漏，不调用 free。
+- `on_degrade` 改为解锁后调用（panic 则 abort）。
+- 每个 size class 的空闲 span 链表改成侵入式双向链表，`deallocate` 不再分配；每个 class 保留最后一个空 span，避免反复建页。
+- dealloc 先查活块再查 fork 前的旧区间；新区域如果和旧区间重叠（占位映射失败时）就拒绝。
+- 测试：逻辑测试改用 Plain 池（新内核按用户计费，并行测试会互相吃额度）；memlock 测试改成“不会 SIGBUS”的性质测试，新旧内核都适用；guard page 测试改查 `/proc/self/maps`。
+- 设计注意：活着的 memfd_secret 映射会阻止休眠，池不归还区域，所以用过 memfd_secret 的进程退出前都会阻止休眠。
 
 ## 没做
 

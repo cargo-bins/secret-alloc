@@ -34,7 +34,14 @@ struct Span {
     used: u32,
     /// One bit per slot; bits past the last slot are pre-set.
     bits: Vec<u64>,
+    /// Links in the per-class list of spans with a free slot (no allocation
+    /// needed to add or remove, so `deallocate` never allocates).
+    prev: u32,
+    next: u32,
+    listed: bool,
 }
+
+const NONE: u32 = u32::MAX;
 
 impl Span {
     fn slots(&self, page: usize) -> u32 {
@@ -68,17 +75,20 @@ struct Block {
 pub(crate) struct Inner {
     cfg: PoolConfig,
     /// Backings this pool may use, strongest first.
-    kinds: Vec<BackingKind>,
+    pub(crate) kinds: Vec<BackingKind>,
     page: usize,
     regions: Vec<Region>,
     spans: Vec<Span>,
     free_spans: Vec<u32>,
-    /// Per size class: spans with at least one free slot.
-    partial: Vec<Vec<u32>>,
-    /// Address ranges inherited from the parent before fork; frees there are no-ops.
-    dead: Vec<(usize, usize)>,
+    /// Per size class: head of the list of spans with at least one free slot.
+    partial: Vec<u32>,
+    /// Regions inherited from the parent before fork (now PROT_NONE placeholders);
+    /// frees there are no-ops.
+    dead: Vec<Region>,
     memfd_unsupported: bool,
     weakest: Option<BackingKind>,
+    /// Set when `weakest` got weaker; the callback runs after the lock is released.
+    pending_degrade: Option<BackingKind>,
     foreign_frees: usize,
 }
 
@@ -89,11 +99,6 @@ fn wipe(p: *mut u8, len: usize) {
         // SAFETY: callers pass a range inside a region that no live block covers.
         unsafe { core::slice::from_raw_parts_mut(p, len) }.zeroize();
     }
-}
-
-fn dangling(align: usize) -> NonNull<u8> {
-    // SAFETY: align is a non-zero power of two.
-    unsafe { NonNull::new_unchecked(ptr::without_provenance_mut(align)) }
 }
 
 fn slice(p: NonNull<u8>, len: usize) -> NonNull<[u8]> {
@@ -113,10 +118,11 @@ impl Inner {
             regions: Vec::new(),
             spans: Vec::new(),
             free_spans: Vec::new(),
-            partial: (0..classes).map(|_| Vec::new()).collect(),
+            partial: vec![NONE; classes],
             dead: Vec::new(),
             memfd_unsupported: false,
             weakest: None,
+            pending_degrade: None,
             foreign_frees: 0,
         }
     }
@@ -128,7 +134,25 @@ impl Inner {
 
     // ---------- region / page heap ----------
 
+    fn simulated_off(&self, kind: BackingKind) -> bool {
+        #[cfg(test)]
+        return match kind {
+            BackingKind::MemfdSecret => self.cfg.simulate_no_memfd_secret,
+            BackingKind::Mlocked => self.cfg.simulate_no_mlock,
+            BackingKind::Plain => false,
+        };
+        #[cfg(not(test))]
+        {
+            let _ = kind;
+            false
+        }
+    }
+
     fn map_region(&mut self, pages: usize) -> Result<usize, AllocError> {
+        if !crate::fork::registered() {
+            // Without the fork handlers a child would reuse unmapped regions.
+            return Err(AllocError);
+        }
         let len = pages.checked_mul(self.page).ok_or(AllocError)?;
         u32::try_from(pages).map_err(|_| AllocError)?;
         self.regions.try_reserve(1).map_err(|_| AllocError)?;
@@ -138,24 +162,28 @@ impl Inner {
 
         for i in 0..self.kinds.len() {
             let kind = self.kinds[i];
-            let skip = match kind {
-                BackingKind::MemfdSecret => {
-                    self.memfd_unsupported || self.cfg.simulate_no_memfd_secret
-                }
-                BackingKind::Mlocked => self.cfg.simulate_no_mlock,
-                BackingKind::Plain => false,
-            };
-            if skip {
+            if (kind == BackingKind::MemfdSecret && self.memfd_unsupported)
+                || self.simulated_off(kind)
+            {
                 continue;
             }
             match Mapping::new(len, kind, !self.cfg.no_guard_pages) {
                 Ok(map) => {
-                    if self.weakest.is_none_or(|w| kind > w) {
+                    // After a fork whose placeholder failed, a new region could land on
+                    // inherited addresses; stale frees would then hit live blocks.
+                    if self
+                        .dead
+                        .iter()
+                        .any(|d| map.overlaps(d.map.base.addr().get(), d.map.len))
+                    {
+                        // SAFETY: just mapped, nothing uses it.
+                        unsafe { map.unmap() };
+                        return Err(AllocError);
+                    }
+                    if self.weakest.is_none_or(|w| kind.is_weaker_than(w)) {
                         self.weakest = Some(kind);
-                        if i != 0
-                            && let Some(cb) = self.cfg.on_degrade
-                        {
-                            cb(kind);
+                        if i != 0 {
+                            self.pending_degrade = Some(kind);
                         }
                     }
                     self.regions.push(Region {
@@ -165,7 +193,8 @@ impl Inner {
                     return Ok(self.regions.len() - 1);
                 }
                 // ENOSYS: old kernel, secretmem.enable=0 or unsupported arch; EPERM: seccomp.
-                // EAGAIN/ENOMEM (RLIMIT_MEMLOCK) are transient and retried next time.
+                // Memlock exhaustion (EAGAIN at mmap, or EFAULT while prefaulting on
+                // newer kernels) is retried next time.
                 Err(e) if kind == BackingKind::MemfdSecret => {
                     if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
                         self.memfd_unsupported = true;
@@ -222,11 +251,34 @@ impl Inner {
         }
     }
 
+    fn list_push(&mut self, class: usize, sid: u32) {
+        let head = self.partial[class];
+        let span = &mut self.spans[sid as usize];
+        (span.prev, span.next, span.listed) = (NONE, head, true);
+        if head != NONE {
+            self.spans[head as usize].prev = sid;
+        }
+        self.partial[class] = sid;
+    }
+
+    fn list_remove(&mut self, class: usize, sid: u32) {
+        let span = &mut self.spans[sid as usize];
+        let (prev, next) = (span.prev, span.next);
+        (span.prev, span.next, span.listed) = (NONE, NONE, false);
+        match prev {
+            NONE => self.partial[class] = next,
+            p => self.spans[p as usize].next = next,
+        }
+        if next != NONE {
+            self.spans[next as usize].prev = prev;
+        }
+    }
+
     fn alloc_small(&mut self, shift: u32) -> Result<(NonNull<u8>, usize), AllocError> {
         let class = (shift - MIN_SHIFT) as usize;
-        let sid = match self.partial[class].last() {
-            Some(&s) => s,
-            None => self.new_span(shift)?,
+        let sid = match self.partial[class] {
+            NONE => self.new_span(shift)?,
+            s => s,
         };
         let page = self.page;
         let span = &mut self.spans[sid as usize];
@@ -245,7 +297,7 @@ impl Inner {
             span.page as usize * page + (slot << shift),
         );
         if span.used == span.slots(page) {
-            self.partial[class].pop();
+            self.list_remove(class, sid);
         }
         Ok((self.at(region, off), 1 << shift))
     }
@@ -260,8 +312,10 @@ impl Inner {
             *bits.last_mut().unwrap_or(&mut 0) = !0 << (slots % 64);
         }
         self.spans.try_reserve(1).map_err(|_| AllocError)?;
-        self.partial[(shift - MIN_SHIFT) as usize]
-            .try_reserve(1)
+        // Room for every span id, so freeing a span never reallocates.
+        let ids = self.spans.len() + 1;
+        self.free_spans
+            .try_reserve(ids.saturating_sub(self.free_spans.len()))
             .map_err(|_| AllocError)?;
         let (r, p) = self.alloc_pages(1)?;
         let span = Span {
@@ -270,6 +324,9 @@ impl Inner {
             shift,
             used: 0,
             bits,
+            prev: NONE,
+            next: NONE,
+            listed: false,
         };
         let sid = match self.free_spans.pop() {
             Some(s) => {
@@ -282,14 +339,16 @@ impl Inner {
             }
         };
         self.regions[r].pages[p] = Page::Small(sid);
-        self.partial[(shift - MIN_SHIFT) as usize].push(sid);
+        self.list_push((shift - MIN_SHIFT) as usize, sid);
         Ok(sid)
     }
 
     // ---------- lookup ----------
 
     fn is_dead(&self, addr: usize) -> bool {
-        self.dead.iter().any(|&(s, l)| addr.wrapping_sub(s) < l)
+        self.dead
+            .iter()
+            .any(|d| addr.wrapping_sub(d.map.base.addr().get()) < d.map.len)
     }
 
     fn block(&self, addr: usize) -> Option<Block> {
@@ -331,11 +390,10 @@ impl Inner {
     // ---------- free ----------
 
     fn dealloc(&mut self, addr: usize) {
-        if self.is_dead(addr) {
-            return;
-        }
         match self.block(addr) {
             Some(b) => self.free_block(b),
+            // Inherited from before fork: the memory is gone, nothing to wipe.
+            None if self.is_dead(addr) => {}
             // Not ours / double free. Must not unwind or abort from here; count it.
             None => self.foreign_frees += 1,
         }
@@ -347,25 +405,27 @@ impl Inner {
         wipe(self.at(b.region, b.off).as_ptr(), b.cap);
         match b.loc {
             Loc::Small { span: sid, slot } => {
-                let page = self.page;
                 let span = &mut self.spans[sid as usize];
-                let was_full = span.used == span.slots(page);
                 span.bits[slot as usize / 64] &= !(1 << (slot % 64));
                 span.used -= 1;
-                let class = (span.shift - MIN_SHIFT) as usize;
-                if span.used == 0 {
-                    // Every slot is zero, so the page goes back to the page heap as-is.
+                let (class, empty, listed) = (
+                    (span.shift - MIN_SHIFT) as usize,
+                    span.used == 0,
+                    span.listed,
+                );
+                let only = self.partial[class] == sid && span.next == NONE;
+                if !listed {
+                    self.list_push(class, sid);
+                } else if empty && !only {
+                    // Every slot is zero, so the page goes back to the page heap
+                    // as-is. The last span of a class stays, to avoid churn.
+                    self.list_remove(class, sid);
+                    let span = &mut self.spans[sid as usize];
                     let (r, p) = (span.region as usize, span.page as usize);
                     span.bits = Vec::new();
-                    let list = &mut self.partial[class];
-                    if let Some(i) = list.iter().position(|&s| s == sid) {
-                        list.swap_remove(i);
-                    }
                     self.regions[r].pages[p] = Page::Free;
+                    // new_span keeps capacity for every span id, so no reallocation.
                     self.free_spans.push(sid);
-                } else if was_full {
-                    // Capacity reserved in new_span, so this never reallocates.
-                    self.partial[class].push(sid);
                 }
             }
             Loc::Run {
@@ -448,7 +508,7 @@ impl Inner {
         let b = self.block(addr).ok_or(AllocError)?;
         if new.size() == 0 {
             self.free_block(b);
-            return Ok(slice(dangling(new.align()), 0));
+            return Ok(slice(new.dangling_ptr(), 0));
         }
         if !addr.is_multiple_of(new.align()) || new.align() > self.page {
             // Only reachable with a stricter new alignment (Vec never does this).
@@ -523,21 +583,30 @@ impl Inner {
                 }
             }
         }
-        s.dead_bytes = self.dead.iter().map(|d| d.1).sum();
+        s.dead_bytes = self.dead.iter().map(|d| d.map.len).sum();
         s
     }
 
     /// Fork child: the regions do not exist here (MADV_DONTFORK). Forget them
-    /// without munmap and fence their addresses off.
+    /// without munmap and fence their addresses off. Avoids the global heap
+    /// where it can (one free child of a multithreaded parent may not be safe
+    /// for every global allocator): metadata is moved or leaked, not freed.
     pub(crate) fn reset_after_fork(&mut self) {
-        for r in self.regions.drain(..) {
+        for r in &self.regions {
+            // If this fails, map_region refuses new regions that overlap.
             r.map.tombstone();
-            self.dead.push((r.map.base.addr().get(), r.map.len));
         }
-        self.spans.clear();
+        if self.dead.is_empty() {
+            core::mem::swap(&mut self.dead, &mut self.regions);
+        } else {
+            // Only after a fork in a fork child: may allocate.
+            self.dead.append(&mut self.regions);
+        }
+        core::mem::forget(core::mem::take(&mut self.spans));
         self.free_spans.clear();
-        self.partial.iter_mut().for_each(Vec::clear);
+        self.partial.fill(NONE);
         self.weakest = None;
+        self.pending_degrade = None;
     }
 
     #[cfg(test)]
@@ -595,12 +664,29 @@ impl Drop for Inner {
 
 impl Pool {
     pub(crate) fn new(cfg: PoolConfig, kinds: &[BackingKind], default_min: BackingKind) -> Self {
+        crate::fork::register();
         Pool(Mutex::new(Inner::new(cfg, kinds, default_min)))
     }
 
     /// Never panics on poison: an allocator must not unwind.
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `f` under the lock, then the `on_degrade` callback (if the pool just
+    /// started using a weaker backing) after the lock is released.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
+        let mut g = self.lock();
+        let r = f(&mut g);
+        let pending = g.pending_degrade.take().zip(g.cfg.on_degrade);
+        drop(g);
+        if let Some((kind, cb)) = pending {
+            // Allocator methods must not unwind.
+            if std::panic::catch_unwind(|| cb(kind)).is_err() {
+                std::process::abort();
+            }
+        }
+        r
     }
 }
 
@@ -617,7 +703,7 @@ unsafe impl Allocator for Pool {
         if layout.size() == 0 {
             return Ok(slice(layout.dangling_ptr(), 0));
         }
-        let (p, n) = self.lock().alloc(layout)?;
+        let (p, n) = self.with(|p| p.alloc(layout))?;
         Ok(slice(p, n))
     }
 
@@ -628,7 +714,7 @@ unsafe impl Allocator for Pool {
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if layout.size() != 0 {
-            self.lock().dealloc(ptr.addr().get());
+            self.with(|p| p.dealloc(ptr.addr().get()));
         }
     }
 
@@ -641,7 +727,7 @@ unsafe impl Allocator for Pool {
         if old.size() == 0 {
             return self.allocate(new);
         }
-        self.lock().grow(ptr.addr().get(), old, new, false)
+        self.with(|p| p.grow(ptr.addr().get(), old, new, false))
     }
 
     unsafe fn grow_zeroed(
@@ -653,7 +739,7 @@ unsafe impl Allocator for Pool {
         if old.size() == 0 {
             return self.allocate_zeroed(new);
         }
-        self.lock().grow(ptr.addr().get(), old, new, true)
+        self.with(|p| p.grow(ptr.addr().get(), old, new, true))
     }
 
     unsafe fn shrink(
@@ -665,6 +751,6 @@ unsafe impl Allocator for Pool {
         if old.size() == 0 {
             return Ok(slice(new.dangling_ptr(), 0));
         }
-        self.lock().shrink(ptr.addr().get(), new)
+        self.with(|p| p.shrink(ptr.addr().get(), new))
     }
 }

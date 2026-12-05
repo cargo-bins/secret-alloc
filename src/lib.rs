@@ -17,6 +17,10 @@
 //!
 //! Do not register it as `#[global_allocator]`: `RLIMIT_MEMLOCK` is far too
 //! small for a whole process.
+//!
+//! A live `memfd_secret` mapping blocks hibernation, and pools never return
+//! their regions, so a process that used `memfd_secret` blocks hibernation
+//! until it exits.
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::marker::PhantomData;
@@ -44,13 +48,15 @@ pub struct PoolConfig {
     pub no_guard_pages: bool,
     /// Size of each new region when the pool grows (default 64 KiB).
     pub chunk_bytes: Option<usize>,
-    /// Called (with the pool lock held, so it must not allocate from this
-    /// pool) the first time the pool has to use a weaker backing than its first choice.
+    /// Called, after the pool lock is released, each time the pool starts
+    /// using a backing weaker than any it used before and weaker than its
+    /// first choice (so at most twice for [`Auto`]; again in a fork child).
+    /// A panic in it aborts the process.
     pub on_degrade: Option<fn(BackingKind)>,
-    #[doc(hidden)]
-    pub simulate_no_memfd_secret: bool,
-    #[doc(hidden)]
-    pub simulate_no_mlock: bool,
+    #[cfg(test)]
+    pub(crate) simulate_no_memfd_secret: bool,
+    #[cfg(test)]
+    pub(crate) simulate_no_mlock: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,7 +81,13 @@ pub struct PoolStats {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InitError {
+    /// The pool already exists (configured by an earlier `init`, even a failed
+    /// one, or created by a first allocation).
     AlreadyInitialized,
+    /// `min_backing` rules out every backing this backend has.
+    NoBacking,
+    /// `pthread_atfork` failed; the pool refuses to map memory.
+    AtFork,
     /// Could not map the reserve with the allowed backings.
     Reserve,
 }
@@ -101,19 +113,23 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
     /// first allocation from it; returns the weakest backing in use.
     fn init(cfg: PoolConfig) -> Result<BackingKind, InitError> {
         let reserve = cfg.reserve_bytes;
-        let mut cfg = Some(cfg);
-        let pool = POOLS[Self::INDEX].get_or_init(|| {
-            fork::register();
-            Pool::new(
-                cfg.take().unwrap_or_default(),
-                Self::KINDS,
-                Self::DEFAULT_MIN,
-            )
+        let mut created = false;
+        let pool = new_pool::<Self>(|| {
+            created = true;
+            cfg
         });
-        if cfg.is_some() {
+        if !created {
             return Err(InitError::AlreadyInitialized);
         }
-        pool.lock().reserve(reserve).map_err(|_| InitError::Reserve)
+        if !fork::registered() {
+            return Err(InitError::AtFork);
+        }
+        pool.with(|p| {
+            if p.kinds.is_empty() {
+                return Err(InitError::NoBacking);
+            }
+            p.reserve(reserve).map_err(|_| InitError::Reserve)
+        })
     }
 
     /// Weakest backing this pool has used so far (`None` before its first region).
@@ -130,10 +146,17 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
 }
 
 fn pool<B: Backend>() -> &'static Pool {
-    POOLS[B::INDEX].get_or_init(|| {
-        fork::register();
-        Pool::new(PoolConfig::default(), B::KINDS, B::DEFAULT_MIN)
-    })
+    match POOLS[B::INDEX].get() {
+        Some(p) => p,
+        None => new_pool::<B>(PoolConfig::default),
+    }
+}
+
+/// Create and publish `B`'s pool (if nobody did yet) while holding the fork
+/// creation lock, so `fork` never sees a half-created pool.
+fn new_pool<B: Backend>(cfg: impl FnOnce() -> PoolConfig) -> &'static Pool {
+    let _creating = fork::creating();
+    POOLS[B::INDEX].get_or_init(|| Pool::new(cfg(), B::KINDS, B::DEFAULT_MIN))
 }
 
 macro_rules! backends {

@@ -26,7 +26,7 @@ jobs:
       - run: cargo test
       - name: Test as root (exercises dropping CAP_IPC_LOCK in the memlock test)
         run: |
-          bin=$(cargo test --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | head -n1)
+          bin=$(cargo test --no-run --message-format=json | jq -r 'select(.profile.test and .executable != null) | .executable')
           sudo "$bin"
 
   miri:
