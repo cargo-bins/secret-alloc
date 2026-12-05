@@ -72,7 +72,7 @@ mod imp {
         MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED,
         PROT_NONE, PROT_READ, PROT_WRITE, c_int, c_void,
     };
-    use std::sync::OnceLock;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     pub(super) fn page_size() -> usize {
         // SAFETY: sysconf has no preconditions.
@@ -193,9 +193,17 @@ mod imp {
     /// A prefaulted memfd_secret mapping of `len` bytes at a kernel-chosen address.
     /// A failure leaves nothing behind.
     unsafe fn map_memfd_secret_tmp(len: usize) -> io::Result<*mut u8> {
-        // Without /dev/zero the pages cannot be prefaulted (see `prefault`); report
-        // it like a missing syscall so the pool stops trying memfd_secret.
-        let zero = dev_zero().ok_or(io::ErrorKind::Unsupported)?;
+        // Opened per region: a process-wide fd could be closed or replaced behind
+        // our back (closefrom, close_range, dup2), and one transient error (EMFILE)
+        // would be cached for good. Only a missing or forbidden /dev/zero means the
+        // pages can never be prefaulted (see `prefault`); report that like a missing
+        // syscall so the pool stops trying memfd_secret.
+        let zero = dev_zero().map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                io::ErrorKind::Unsupported.into()
+            }
+            _ => e,
+        })?;
         // SAFETY: plain syscall.
         let fd = unsafe { libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC) } as c_int;
         if fd < 0 {
@@ -219,21 +227,22 @@ mod imp {
         // The mapping keeps the file alive; the fd is not needed any more.
         unsafe { libc::close(fd) };
         let tmp = tmp?;
-        unsafe { prefault(zero, tmp, len) }.inspect_err(|_| {
+        unsafe { prefault(zero.as_raw_fd(), tmp, len) }.inspect_err(|_| {
             // SAFETY: tmp is our own mapping; dropping it releases its memlock charge.
             unsafe { libc::munmap(tmp.cast(), len) };
         })?;
         Ok(tmp)
     }
 
-    /// `/dev/zero`, opened once and kept open (`O_CLOEXEC`) for the process.
-    fn dev_zero() -> Option<c_int> {
-        static FD: OnceLock<Option<c_int>> = OnceLock::new();
-        *FD.get_or_init(|| {
-            // SAFETY: plain open of a constant path.
-            let fd = unsafe { libc::open(c"/dev/zero".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-            (fd >= 0).then_some(fd)
-        })
+    /// Opens `/dev/zero` without touching the heap.
+    fn dev_zero() -> io::Result<OwnedFd> {
+        // SAFETY: plain open of a constant path.
+        let fd = unsafe { libc::open(c"/dev/zero".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just opened and is owned by nobody else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     /// Linux 7.3 (and stable backports, e.g. Debian 6.1.192/6.12.113, Ubuntu 7.0

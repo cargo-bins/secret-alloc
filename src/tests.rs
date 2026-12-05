@@ -519,6 +519,11 @@ mod linux {
             // so that a crash anywhere above cannot pass for this one. This also
             // runs the reset path a second time (fork of a fork child).
             let gc = in_child(|| {
+                // Second reset: the child's own region is fenced as well.
+                let (s, child_addr) = (Auto::stats(), n.as_ptr().addr());
+                if s.regions != 0 || maps_perms(child_addr).as_deref() != Some("---p") {
+                    return 26;
+                }
                 unsafe { core::ptr::read_volatile(addr as *const u8) };
                 23
             });
