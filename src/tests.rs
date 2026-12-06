@@ -332,6 +332,69 @@ fn sys_plain_wipes_on_shrink_and_grows() {
     assert_eq!(&v[..], b"test");
 }
 
+/// Inner allocator for ZeroOnDealloc tests: refuses to move data itself and
+/// checks that every block comes back zeroed.
+#[derive(Default)]
+struct CheckZero {
+    frees: core::cell::Cell<usize>,
+}
+
+unsafe impl Allocator for CheckZero {
+    fn allocate(&self, l: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // Over-allocate, to check that the wrapper hides the excess.
+        let big = Layout::from_size_align(l.size() + 32, l.align()).unwrap();
+        let p = std::alloc::Global.allocate(big)?;
+        unsafe { p.cast::<u8>().as_ptr().write_bytes(PATTERN, p.len()) };
+        Ok(p)
+    }
+    unsafe fn deallocate(&self, p: NonNull<u8>, l: Layout) {
+        let bytes = unsafe { core::slice::from_raw_parts(p.as_ptr(), l.size()) };
+        assert!(bytes.iter().all(|b| *b == 0), "freed without zeroing");
+        self.frees.set(self.frees.get() + 1);
+        let big = Layout::from_size_align(l.size() + 32, l.align()).unwrap();
+        unsafe { std::alloc::Global.deallocate(p, big) }
+    }
+    unsafe fn grow(
+        &self,
+        _: NonNull<u8>,
+        _: Layout,
+        _: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        panic!("ZeroOnDealloc must not let the inner allocator move data")
+    }
+    unsafe fn shrink(
+        &self,
+        _: NonNull<u8>,
+        _: Layout,
+        _: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        panic!("ZeroOnDealloc must not let the inner allocator move data")
+    }
+}
+
+#[test]
+fn zero_on_dealloc_wipes_every_block() {
+    let inner = CheckZero::default();
+    let a = ZeroOnDealloc(&inner);
+    let l = Layout::from_size_align(24, 8).unwrap();
+    let p = a.allocate(l).unwrap();
+    assert_eq!(p.len(), 24, "exact length, no excess");
+    let z = a.allocate_zeroed(l).unwrap();
+    assert!(unsafe { z.as_ref() }.iter().all(|b| *b == 0));
+    unsafe {
+        a.deallocate(z.cast(), l);
+        a.deallocate(p.cast(), l);
+    }
+    let mut v: Vec<u8, _> = Vec::new_in(ZeroOnDealloc(&inner));
+    v.extend_from_slice(b"test pattern, not a secret");
+    v.resize(1000, PATTERN); // grows (moves) several times
+    v.truncate(4);
+    v.shrink_to_fit();
+    assert_eq!(&v[..], b"test");
+    drop(v);
+    assert!(inner.frees.get() >= 5);
+}
+
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux {
     use super::*;

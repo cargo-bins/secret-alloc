@@ -45,9 +45,11 @@ mod pool;
 pub mod sys;
 #[cfg(test)]
 mod tests;
+mod wrap;
 
 pub use backing::BackingKind;
 use pool::Pool;
+pub use wrap::ZeroOnDealloc;
 
 #[derive(Clone, Debug, Default)]
 pub struct PoolConfig {
