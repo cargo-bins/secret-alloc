@@ -8,6 +8,10 @@
 //! `PROT_NONE`.
 //! Pool creation holds [`CREATE`], which `prepare` takes first, so a pool cannot
 //! appear (and map regions) between `prepare` and the fork.
+//!
+//! Forks that skip `pthread_atfork` (`_Fork`, raw `clone`/`clone3`) still do
+//! not get the regions, but they keep the `memfd_secret` files open until
+//! they exec (the files are `O_CLOEXEC`), and their pools are not reset.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};

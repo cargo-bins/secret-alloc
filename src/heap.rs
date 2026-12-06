@@ -360,7 +360,7 @@ impl<S: Strategy> Inner<S> {
     // ---------- misc ----------
 
     pub(crate) fn reserve(&mut self, bytes: usize) -> Result<BackingKind, AllocError> {
-        self.add_memory(self.strategy.reserve_bytes(bytes), false)?;
+        self.add_memory(self.strategy.bytes_to_map(bytes), false)?;
         self.weakest.ok_or(AllocError)
     }
 

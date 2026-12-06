@@ -70,9 +70,10 @@ pub unsafe trait Strategy: Send {
     }
 
     /// How much fresh memory [`Heap::reserve`](crate::Heap::reserve) maps so
-    /// that `bytes` of it are usable, e.g. with room to align to the
-    /// strategy's own page.
-    fn reserve_bytes(&self, bytes: usize) -> usize {
+    /// that `bytes` of it are usable: the same slack the strategy adds to
+    /// [`Fail::NeedMemory`], e.g. room to align to its own page. Returning
+    /// too little only makes `reserve` less useful, never unsafe.
+    fn bytes_to_map(&self, bytes: usize) -> usize {
         bytes
     }
 
@@ -467,7 +468,7 @@ unsafe impl Strategy for SizeClass {
         self.block(ptr.addr().get()).is_some()
     }
 
-    fn reserve_bytes(&self, bytes: usize) -> usize {
+    fn bytes_to_map(&self, bytes: usize) -> usize {
         bytes.saturating_add(self.slack)
     }
 

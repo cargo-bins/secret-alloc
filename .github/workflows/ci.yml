@@ -24,6 +24,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: uname -r && ulimit -l
       - run: cargo test
+      - name: Fork race stress test
+        run: cargo test --release -- --ignored
       - name: Test as root (exercises dropping CAP_IPC_LOCK in the memlock test)
         run: |
           bin=$(cargo test --no-run --message-format=json | jq -r 'select(.profile.test and .executable != null) | .executable')

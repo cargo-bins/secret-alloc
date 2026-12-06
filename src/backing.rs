@@ -211,6 +211,8 @@ mod imp {
             if let Some(i) = fds.iter().position(|f| *f == self.0) {
                 fds.swap_remove(i);
             }
+            // Close before unlocking: a fork in between would inherit an
+            // unlisted file (hence a raw fd, not an OwnedFd closed after this).
             // SAFETY: owned by this value.
             unsafe { libc::close(self.0) };
         }
@@ -364,10 +366,12 @@ mod imp {
             libc::munmap(tmp.cast(), add);
         };
         // DONTFORK/DONTDUMP move with the mapping on mremap.
-        let r = unsafe { no_dump_no_fork(tmp, add) };
+        if let Err(e) = unsafe { no_dump_no_fork(tmp, add) } {
+            undo_tmp();
+            return Err(e);
+        }
         drop(fds);
-        let r = r.and_then(|()| unsafe { prefault(zero.as_raw_fd(), tmp, add) });
-        if let Err(e) = r {
+        if let Err(e) = unsafe { prefault(zero.as_raw_fd(), tmp, add) } {
             undo_tmp();
             return Err(e);
         }

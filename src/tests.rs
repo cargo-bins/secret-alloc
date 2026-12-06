@@ -1020,6 +1020,46 @@ mod linux {
         unsafe { heap.deallocate(p.cast(), l) };
     }
 
+    /// Stress test for the window between creating or mapping a region's
+    /// file and the fork handlers seeing it: one thread keeps creating heaps
+    /// while this one forks, and no child may hold a `memfd_secret` file or
+    /// mapping. Slow (tens of seconds), so run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn fork_never_races_memfd_creation_or_mapping() {
+        use std::sync::atomic::AtomicBool;
+        if !memfd_secret_available() {
+            return;
+        }
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(|| {
+            let l = Layout::from_size_align(64, 8).unwrap();
+            while !STOP.load(Ordering::Relaxed) {
+                let heap = Heap::with_backend::<MemfdSecret>(
+                    SizeClass::new(),
+                    PoolConfig {
+                        region_bytes: Some(1 << 16),
+                        ..Default::default()
+                    },
+                );
+                if let Ok(p) = heap.allocate(l) {
+                    unsafe { heap.deallocate(p.cast(), l) };
+                }
+            }
+        });
+        let mut leaked = 0;
+        for _ in 0..10_000 {
+            let st = in_child(|| {
+                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                (secret_fds() + maps.matches("secretmem").count()) as i32
+            });
+            leaked += (exit_code(st) != 0) as usize;
+        }
+        STOP.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert_eq!(leaked, 0, "children with a secretmem file or mapping");
+    }
+
     /// A `memfd_secret` region grows in place: each extension maps the next
     /// part of the file and moves it into place, one VMA however often.
     #[test]
