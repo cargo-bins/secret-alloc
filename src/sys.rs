@@ -10,6 +10,17 @@
 //! Live mappings are recorded in a process-wide table, so that a fork child
 //! (which does not inherit them: `MADV_DONTFORK`) fences their addresses off
 //! and treats freeing them as a no-op, as the pools do.
+//!
+//! Limits:
+//! - Each live [`MemfdSecret`] (or `memfd_secret`-backed [`Best`]) allocation
+//!   keeps its own file descriptor open so that it can grow, so about a
+//!   thousand of them reach the usual `RLIMIT_NOFILE` soft limit of 1024. Then
+//!   `MemfdSecret` fails and `Best` falls back to `mlock`. Use a
+//!   [`Heap`](crate::Heap) for many small allocations.
+//! - On Windows a process can only lock about its minimum working set
+//!   (roughly 200 KiB by default), so [`VirtualLock`] fails after a few
+//!   allocations unless the application raises it with
+//!   `SetProcessWorkingSetSize`. This crate does not change it for you.
 
 use crate::backing::{BackingKind, Mapping, page_size};
 use core::alloc::{AllocError, Allocator, Layout};
@@ -296,8 +307,9 @@ sys_allocator! {
     Mlock, &[BackingKind::Mlocked]
 }
 sys_allocator! {
-    /// Pages locked into the working set with `VirtualLock` (limited by the
-    /// process's minimum working set size).
+    /// Pages locked into the working set with `VirtualLock`. Limited by the
+    /// process's minimum working set size, about 200 KiB by default: raise it
+    /// with `SetProcessWorkingSetSize` before locking more.
     #[cfg(windows)]
     VirtualLock, &[BackingKind::Mlocked]
 }

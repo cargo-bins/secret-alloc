@@ -6,6 +6,7 @@ use crate::backing::{BackingKind, Mapping, default_region_bytes};
 use crate::strategy::{Fail, SizeClass, Strategy};
 use crate::{Backend, PoolConfig, PoolStats};
 use core::alloc::{AllocError, Allocator, Layout};
+use core::mem::ManuallyDrop;
 use core::ptr::{self, NonNull};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use zeroize::Zeroize;
@@ -26,12 +27,14 @@ const DEFAULT_CHUNK: usize = 64 * 1024;
 /// back to allocate + copy + wipe when a strategy cannot resize in place.
 ///
 /// After `fork`, the child cannot use the parent's regions (they are not
-/// inherited). The process-wide pools behind [`SecretAlloc`](crate::SecretAlloc)
-/// are reset by the fork handlers. Any other heap resets itself on its next use
-/// in the child; it must not be in use by another thread while forking.
+/// inherited), and the fork handlers close every region's `memfd_secret` file
+/// in the child. The process-wide pools behind [`SecretAlloc`](crate::SecretAlloc)
+/// are reset by the fork handlers too. Any other heap resets itself on its next
+/// use (or drop) in the child; it must not be in use by another thread while
+/// forking, or the child deadlocks on its lock.
 pub struct Heap<S: Strategy = SizeClass>(Mutex<Inner<S>>);
 
-pub(crate) struct Inner<S> {
+pub(crate) struct Inner<S: Strategy> {
     cfg: PoolConfig,
     /// Backings this heap may use, strongest first.
     pub(crate) kinds: Vec<BackingKind>,
@@ -49,12 +52,13 @@ pub(crate) struct Inner<S> {
     foreign_frees: usize,
     /// `fork::generation()` this heap's regions belong to.
     generation: u64,
-    strategy: S,
+    /// Dropped before the regions are unmapped.
+    strategy: ManuallyDrop<S>,
 }
 
 // SAFETY: the raw pointers are addresses of memory this heap owns (or borrows
 // exclusively, for `fixed`); all access is under the lock.
-unsafe impl<S: Send> Send for Inner<S> {}
+unsafe impl<S: Strategy> Send for Inner<S> {}
 
 fn wipe(p: NonNull<u8>, len: usize) {
     if len != 0 {
@@ -84,7 +88,7 @@ impl<S: Strategy> Inner<S> {
             pending_degrade: None,
             foreign_frees: 0,
             generation: crate::fork::generation(),
-            strategy,
+            strategy: ManuallyDrop::new(strategy),
         }
     }
 
@@ -408,8 +412,15 @@ impl Inner<SizeClass> {
     }
 }
 
-impl<S> Drop for Inner<S> {
+impl<S: Strategy> Drop for Inner<S> {
     fn drop(&mut self) {
+        // In a fork child that has not used the heap yet, `regions` are the
+        // parent's: the child may have mapped something into the holes they
+        // left. Reset first, which fences and forgets them.
+        self.check_fork();
+        // A strategy's Drop may still look at the memory it managed.
+        // SAFETY: not used again.
+        unsafe { ManuallyDrop::drop(&mut self.strategy) };
         for r in &self.regions {
             // SAFETY: a Heap is only dropped once nothing borrows it any more.
             unsafe { r.unmap() };

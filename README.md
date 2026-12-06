@@ -18,6 +18,8 @@ Needs Rust 1.100 (stable `Allocator` trait).
 Notes:
 
 - A live `memfd_secret` mapping blocks hibernation, and pools keep their regions, so a process that used `memfd_secret` blocks hibernation until it exits.
+- On Windows, `VirtualLock` only locks up to the process's minimum working set (about 200 KiB by default). Raise it with `SetProcessWorkingSetSize` if you need more locked memory, or allocations fall back to (or, by default, fail instead of using) plain pages.
+- Each live `sys::MemfdSecret` allocation holds its own file descriptor; use a `Heap` or `SecretAlloc` for many small secrets.
 - Since Linux 7.3 (and stable backports) `memfd_secret` pages are charged to the user's `RLIMIT_MEMLOCK` when first touched, and an access past the limit is `SIGBUS`. Heaps prefault every extension from the kernel side, so running out shows up as a failed allocation (or a fallback) instead.
 
 ## License

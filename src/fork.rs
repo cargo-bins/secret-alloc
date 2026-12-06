@@ -35,10 +35,16 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{MutexGuard, Once, PoisonError};
 
+    #[cfg(target_os = "linux")]
+    type MemFds = MutexGuard<'static, Vec<libc::c_int>>;
+    #[cfg(not(target_os = "linux"))]
+    type MemFds = ();
+
     type Guards = (
         MutexGuard<'static, ()>,
         [Option<MutexGuard<'static, Inner<SizeClass>>>; 4],
         MutexGuard<'static, Registry>,
+        MemFds,
     );
 
     /// Written only while `CREATE` is held (by `prepare`, until `parent`/`child`),
@@ -54,10 +60,15 @@ mod imp {
         let create = CREATE.lock().unwrap_or_else(PoisonError::into_inner);
         // Always in POOLS order, so this cannot deadlock with another prepare.
         let pools = core::array::from_fn(|i| POOLS[i].get().map(|p| p.lock()));
-        // Last: nothing takes a pool lock while holding the registry.
+        // Then the registry: nothing takes a pool lock while holding it.
         let sys = registry();
+        // Last: taken under any heap's lock or the registry, never the other way.
+        #[cfg(target_os = "linux")]
+        let fds = crate::backing::memfds();
+        #[cfg(not(target_os = "linux"))]
+        let fds = ();
         // SAFETY: CREATE is held.
-        unsafe { *HELD.0.get() = Some((create, pools, sys)) };
+        unsafe { *HELD.0.get() = Some((create, pools, sys, fds)) };
     }
     extern "C" fn parent() {
         // SAFETY: CREATE is still held by this thread (inside HELD).
@@ -66,7 +77,20 @@ mod imp {
     extern "C" fn child() {
         // SAFETY: as in parent.
         super::GENERATION.fetch_add(1, Ordering::AcqRel);
-        if let Some((create, mut pools, mut sys)) = unsafe { (*HELD.0.get()).take() } {
+        if let Some((create, mut pools, mut sys, fds)) = unsafe { (*HELD.0.get()).take() } {
+            // Every region's memfd_secret file, including those of heaps that
+            // reset lazily: the child must not keep the parent's secrets open.
+            #[cfg(target_os = "linux")]
+            {
+                let mut fds = fds;
+                for fd in fds.drain(..) {
+                    // SAFETY: registered region files; their Mappings forget
+                    // them in reset_after_fork.
+                    unsafe { libc::close(fd) };
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let () = fds;
             pools
                 .iter_mut()
                 .flatten()

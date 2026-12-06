@@ -70,7 +70,8 @@ pub struct PoolConfig {
     /// Weakest backing the pool may use; allocations fail rather than go
     /// below it. `None` means the backend's default (`Mlocked` for [`Auto`]).
     pub min_backing: Option<BackingKind>,
-    /// Bytes mapped up front by [`Backend::init`] (at least one page).
+    /// Bytes mapped up front by [`Backend::init`] (at least one page). Only
+    /// the process-wide pools read it; for a [`Heap`] call [`Heap::reserve`].
     pub reserve_bytes: usize,
     /// Disable the `PROT_NONE` page before and after every region.
     pub no_guard_pages: bool,
@@ -91,6 +92,10 @@ pub struct PoolConfig {
     pub(crate) simulate_no_mlock: bool,
 }
 
+/// Counters from [`SecretAlloc::stats`] or [`Heap::stats`]. The heap fills in
+/// the backing, region and fork counters; the block counters (`free_pages` to
+/// `run_bytes`) come from [`Strategy::stats`], and their names follow
+/// [`SizeClass`], so another strategy may leave them at zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
     pub regions: usize,

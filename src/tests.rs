@@ -551,8 +551,104 @@ fn slice_alloc_wipes_its_buffer() {
     assert!(buf.iter().all(|b| unsafe { b.assume_init() } == 0));
 }
 
+#[test]
+fn slice_alloc_refuses_buffers_without_a_whole_page() {
+    use core::mem::MaybeUninit;
+    #[repr(align(1024))]
+    struct Aligned([MaybeUninit<u8>; 2048]);
+    let mut buf = Aligned([MaybeUninit::new(PATTERN); 2048]);
+    // Smaller than one page.
+    assert!(SliceAlloc::new(&mut buf.0[..1000], SizeClass::with_page_size(1024)).is_err());
+    // Big enough, but no page boundary with a whole page after it.
+    assert!(SliceAlloc::new(&mut buf.0[1..1100], SizeClass::with_page_size(1024)).is_err());
+    // A whole page.
+    let a = SliceAlloc::new(&mut buf.0[1..2048], SizeClass::with_page_size(1024)).unwrap();
+    let b = Box::new_in(7u64, &a);
+    assert_eq!(*b, 7);
+}
+
+/// Strategy pages larger than the OS page: a region start is only OS page
+/// aligned, so the strategy asks for enough to reach its first page, and keeps
+/// the rest for when the region grows.
+#[test]
+fn strategy_pages_larger_than_os_pages() {
+    let os = plain().lock().page_size();
+    let page = 16 * os;
+    let heap = Heap::with_backend::<Plain>(
+        SizeClass::with_page_size(page),
+        PoolConfig {
+            chunk_bytes: Some(os),
+            ..Default::default()
+        },
+    );
+    let mut held = Vec::new();
+    for size in [16, 3 * page, 100, page + 1, 2 * page] {
+        let mut v = try_vec_with_capacity::<u8, _>(size, &heap).unwrap();
+        v.resize(size, PATTERN);
+        held.push(v);
+    }
+    let s = heap.stats();
+    assert_eq!(s.regions, 1);
+    // Spans for the 16 and 128 byte classes, runs of 3 + 2 + 2 pages.
+    assert_eq!((s.span_pages, s.runs, s.run_bytes), (2, 3, 7 * page));
+    // Every committed byte is a strategy page, except the bytes before the
+    // first page boundary and the end that does not make a whole page yet.
+    let pages = s.free_pages + s.span_pages + s.run_bytes / page;
+    let lost = s.plain_bytes - pages * page;
+    assert!(lost < 2 * page, "{lost} bytes not usable");
+}
+
+#[cfg(all(unix, not(miri)))]
+mod unix {
+    use super::*;
+
+    /// Run `f` in a forked child; return its wait status.
+    pub(super) fn in_child(f: impl FnOnce() -> i32) -> i32 {
+        unsafe {
+            match libc::fork() {
+                0 => libc::_exit(f()),
+                pid => {
+                    let mut st = 0;
+                    assert_eq!(libc::waitpid(pid, &mut st, 0), pid);
+                    st
+                }
+            }
+        }
+    }
+
+    pub(super) fn exit_code(st: i32) -> i32 {
+        assert!(libc::WIFEXITED(st), "child died: status {st:#x}");
+        libc::WEXITSTATUS(st)
+    }
+
+    /// Memory from before a fork is not inherited (`MADV_DONTFORK` or
+    /// `minherit`): touching it in the child faults.
+    #[test]
+    fn inherited_pointers_fault_in_child() {
+        let mut v: SecretBytes<Plain> = Vec::with_capacity_in(64, SecretAlloc::new());
+        v.extend_from_slice(b"not a real secret, test pattern");
+        let addr = v.as_ptr().addr();
+        let st = in_child(|| {
+            // In a grandchild, so that a crash anywhere else cannot pass for it.
+            let gc = in_child(|| {
+                unsafe { core::ptr::read_volatile(addr as *const u8) };
+                50
+            });
+            if libc::WIFSIGNALED(gc) && [libc::SIGSEGV, libc::SIGBUS].contains(&libc::WTERMSIG(gc))
+            {
+                0
+            } else {
+                51
+            }
+        });
+        assert_eq!(exit_code(st), 0);
+        assert_eq!(&v[..], b"not a real secret, test pattern");
+    }
+}
+
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux {
+    use super::unix::{exit_code, in_child};
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -654,25 +750,6 @@ mod linux {
         let v = try_vec_with_capacity::<u8, _>(100, &pool).unwrap();
         assert_eq!(pool.lock().backing_kind(), Some(BackingKind::MemfdSecret));
         drop(v);
-    }
-
-    /// Run `f` in a forked child; return its wait status.
-    fn in_child(f: impl FnOnce() -> i32) -> i32 {
-        unsafe {
-            match libc::fork() {
-                0 => libc::_exit(f()),
-                pid => {
-                    let mut st = 0;
-                    assert_eq!(libc::waitpid(pid, &mut st, 0), pid);
-                    st
-                }
-            }
-        }
-    }
-
-    fn exit_code(st: i32) -> i32 {
-        assert!(libc::WIFEXITED(st), "child died: status {st:#x}");
-        libc::WEXITSTATUS(st)
     }
 
     /// Real RLIMIT_MEMLOCK exhaustion. Older kernels refuse the mmap (EAGAIN);
@@ -877,6 +954,84 @@ mod linux {
                 .all(|b| *b == PATTERN)
         );
         unsafe { heap.deallocate(p, l) };
+    }
+
+    /// Dropping a heap in a fork child before using it must not unmap the
+    /// parent's (uninherited) regions, where the child may have mapped
+    /// something else since.
+    #[test]
+    fn dropping_a_heap_in_a_fork_child_leaves_new_mappings_alone() {
+        let heap = Heap::with_backend::<Plain>(SizeClass::new(), PoolConfig::default());
+        let l = Layout::from_size_align(64, 8).unwrap();
+        let p = heap.allocate(l).unwrap().cast::<u8>();
+        let pg = crate::backing::page_size();
+        let page = p.addr().get() & !(pg - 1);
+        let st = in_child(|| unsafe {
+            let q = libc::mmap(
+                page as *mut libc::c_void,
+                pg,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            );
+            if q.addr() != page {
+                return 60;
+            }
+            q.cast::<u8>().write(PATTERN);
+            drop(heap);
+            if maps_perms(page).as_deref() != Some("rw-p") || q.cast::<u8>().read() != PATTERN {
+                return 61;
+            }
+            0
+        });
+        assert_eq!(exit_code(st), 0);
+    }
+
+    /// A `memfd_secret` region grows in place: each extension maps the next
+    /// part of the file and moves it into place, one VMA however often.
+    #[test]
+    fn memfd_secret_region_grows_in_place() {
+        if !memfd_secret_available() {
+            return;
+        }
+        let pg = crate::backing::page_size();
+        let pool = pool_new(
+            PoolConfig {
+                chunk_bytes: Some(pg),
+                region_bytes: Some(256 * pg),
+                ..Default::default()
+            },
+            MemfdSecret::KINDS,
+            BackingKind::MemfdSecret,
+        );
+        let Ok(mut v) = try_vec_with_capacity::<u8, _>(pg, &pool) else {
+            eprintln!("memfd_secret mapping refused (RLIMIT_MEMLOCK?), skipping");
+            return;
+        };
+        v.resize(pg, PATTERN);
+        let p0 = v.as_ptr();
+        for pages in 2..=64 {
+            v.reserve_exact(pages * pg - v.len());
+            v.resize(pages * pg, PATTERN);
+            assert_eq!(v.as_ptr(), p0, "moved at {pages} pages");
+        }
+        assert!(v.iter().all(|b| *b == PATTERN));
+        let (start, end) = (p0.addr(), p0.addr() + v.len());
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let vmas = maps
+            .lines()
+            .filter(|l| {
+                let (s, e) = l.split_once(' ').unwrap().0.split_once('-').unwrap();
+                let (s, e) = (
+                    usize::from_str_radix(s, 16).unwrap(),
+                    usize::from_str_radix(e, 16).unwrap(),
+                );
+                s < end && start < e
+            })
+            .count();
+        assert_eq!(vmas, 1);
+        assert_eq!(pool.lock().stats().regions, 1);
     }
 
     fn maps_perms(addr: usize) -> Option<String> {
