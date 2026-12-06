@@ -1,8 +1,11 @@
 //! fork(2) handling.
 //!
 //! Regions are `MADV_DONTFORK`, so a child does not get them. The handlers
-//! hold every pool lock and the [`sys`](crate::sys) registry across fork (so the child never inherits one locked)
-//! and reset the child's pools, fencing the old addresses off with `PROT_NONE`.
+//! hold every pool lock, the [`sys`](crate::sys) registry and (on Linux) the
+//! list of open `memfd_secret` files across fork, so the child never inherits
+//! one locked. The child closes every listed file, including those of heaps
+//! that reset lazily, and resets its pools, fencing the old addresses off with
+//! `PROT_NONE`.
 //! Pool creation holds [`CREATE`], which `prepare` takes first, so a pool cannot
 //! appear (and map regions) between `prepare` and the fork.
 

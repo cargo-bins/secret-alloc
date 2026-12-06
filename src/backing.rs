@@ -35,10 +35,10 @@ pub(crate) struct Mapping {
     pub(crate) kind: BackingKind,
     area: NonNull<u8>,
     area_len: usize,
-    /// The memfd_secret file behind the region, kept to extend it. Registered
-    /// in [`memfds`] so that a fork child closes it right away.
+    /// The memfd_secret file behind the region, kept to extend it. Closed
+    /// when the mapping is dropped.
     #[cfg(all(target_os = "linux", not(miri)))]
-    fd: Option<libc::c_int>,
+    fd: Option<imp::SecretFd>,
 }
 
 // SAFETY: a Mapping is plain address-range bookkeeping; access is synchronised
@@ -98,7 +98,7 @@ impl Mapping {
         Ok(m)
     }
 
-    /// Unmap the region and close its file.
+    /// Unmap the region. Its file is closed when the `Mapping` is dropped.
     ///
     /// # Safety
     /// Nothing may use the region afterwards.
@@ -184,32 +184,44 @@ mod imp {
         check(unsafe { libc::mmap(at.cast(), len, PROT_NONE, flags, -1, 0) })
     }
 
+    /// A region's memfd_secret file, listed in [`memfds`] for as long as it is
+    /// open. Dropping it unlists and closes it.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug)]
+    pub(crate) struct SecretFd(c_int);
+
+    #[cfg(target_os = "linux")]
+    impl SecretFd {
+        /// Created under the [`memfds`] lock, which the fork handlers take: a
+        /// fork from another thread happens either before the file exists or
+        /// after it is listed (and the child closes it).
+        fn create(size: usize) -> io::Result<Self> {
+            let mut fds = memfds();
+            fds.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            let raw = memfd_secret(size)?.into_raw_fd();
+            fds.push(raw);
+            Ok(SecretFd(raw))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SecretFd {
+        fn drop(&mut self) {
+            let mut fds = memfds();
+            if let Some(i) = fds.iter().position(|f| *f == self.0) {
+                fds.swap_remove(i);
+            }
+            // SAFETY: owned by this value.
+            unsafe { libc::close(self.0) };
+        }
+    }
+
     pub(super) fn reserve(reserved: usize, kind: BackingKind, guard: bool) -> io::Result<Mapping> {
         #[cfg(target_os = "linux")]
         let fd = match kind {
-            BackingKind::MemfdSecret => Some(memfd_secret(reserved)?),
+            BackingKind::MemfdSecret => Some(SecretFd::create(reserved)?),
             _ => None,
         };
-        #[cfg(target_os = "linux")]
-        let fd = fd.map(|f| {
-            let mut fds = memfds();
-            fds.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
-            let raw = f.into_raw_fd();
-            fds.push(raw);
-            Ok::<_, io::Error>(raw)
-        });
-        #[cfg(target_os = "linux")]
-        let fd = fd.transpose()?;
-        // From here on, a failure must close and unregister the file.
-        #[cfg(target_os = "linux")]
-        let fail = |e: io::Error| {
-            if let Some(fd) = fd {
-                close_memfd(fd);
-            }
-            e
-        };
-        #[cfg(not(target_os = "linux"))]
-        let fail = |e: io::Error| e;
         #[cfg(not(target_os = "linux"))]
         if kind == BackingKind::MemfdSecret {
             return Err(io::ErrorKind::Unsupported.into());
@@ -217,13 +229,12 @@ mod imp {
         let g = if guard { page_size() } else { 0 };
         let area_len = reserved
             .checked_add(2 * g)
-            .ok_or(io::ErrorKind::OutOfMemory)
-            .map_err(|e| fail(e.into()))?;
+            .ok_or(io::ErrorKind::OutOfMemory)?;
         // The whole area starts as PROT_NONE and is committed from the start of
         // the data part as the region grows. No MAP_NORESERVE: committing later
         // then charges overcommit normally. PROT_NONE private pages cost nothing.
         // SAFETY: fresh mapping at a kernel-chosen address.
-        let area = unsafe { placeholder(null_mut(), area_len, 0) }.map_err(fail)?;
+        let area = unsafe { placeholder(null_mut(), area_len, 0) }?;
         Ok(Mapping {
             // SAFETY: inside the area; mmap never returns null on success here.
             base: unsafe { NonNull::new_unchecked(area.add(g)) },
@@ -335,7 +346,7 @@ mod imp {
     /// then move it to the end of the region in one step.
     #[cfg(target_os = "linux")]
     unsafe fn grow_memfd_secret(m: &mut Mapping, data: *mut u8, add: usize) -> io::Result<()> {
-        let fd = m.fd.expect("memfd region has a file");
+        let fd = m.fd.as_ref().expect("memfd region has a file").0;
         let off = m.len as libc::off_t;
         // Opened per extension: a process-wide fd could be closed or replaced
         // behind our back (closefrom, close_range, dup2), and one transient error
@@ -343,16 +354,19 @@ mod imp {
         let zero = dev_zero()?;
         // Older kernels fail with EAGAIN here when RLIMIT_MEMLOCK would be exceeded.
         let prot = PROT_READ | PROT_WRITE;
+        // Until DONTFORK is set, hold the lock the fork handlers take, so that
+        // a fork from another thread never gets a shared view of the file.
+        let fds = memfds();
         let tmp = check(unsafe { libc::mmap(null_mut(), add, prot, MAP_SHARED, fd, off) })?;
         // Pages a failed prefault did fault in stay in the file (zero) and are
         // reused by the next attempt at this offset.
         let undo_tmp = || unsafe {
             libc::munmap(tmp.cast(), add);
         };
-        // DONTFORK/DONTDUMP first: they move with the mapping on mremap, and a
-        // fork in between never sees a shared view of the secret file.
-        let r = unsafe { no_dump_no_fork(tmp, add) }
-            .and_then(|()| unsafe { prefault(zero.as_raw_fd(), tmp, add) });
+        // DONTFORK/DONTDUMP move with the mapping on mremap.
+        let r = unsafe { no_dump_no_fork(tmp, add) };
+        drop(fds);
+        let r = r.and_then(|()| unsafe { prefault(zero.as_raw_fd(), tmp, add) });
         if let Err(e) = r {
             undo_tmp();
             return Err(e);
@@ -416,29 +430,13 @@ mod imp {
 
     pub(super) unsafe fn unmap(m: &Mapping) {
         unsafe { libc::munmap(m.area.as_ptr().cast(), m.area_len) };
-        #[cfg(target_os = "linux")]
-        if let Some(fd) = m.fd {
-            close_memfd(fd);
-        }
-    }
-
-    /// Unregister and close a region's memfd_secret file.
-    #[cfg(target_os = "linux")]
-    fn close_memfd(fd: c_int) {
-        let mut fds = memfds();
-        if let Some(i) = fds.iter().position(|f| *f == fd) {
-            fds.swap_remove(i);
-        }
-        // SAFETY: the region owned it.
-        unsafe { libc::close(fd) };
     }
 
     pub(super) fn tombstone(m: &mut Mapping) -> bool {
-        // The fork child handler already closed it (see `MEMFDS`).
+        // The fork child handler already closed it (see `MEMFDS`): don't close
+        // it again, the number may belong to a new file by now.
         #[cfg(target_os = "linux")]
-        {
-            m.fd = None;
-        }
+        core::mem::forget(m.fd.take());
         if m.len == 0 {
             // Nothing was committed; the placeholders were inherited as they are.
             return true;

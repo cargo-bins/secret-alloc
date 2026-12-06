@@ -69,6 +69,13 @@ pub unsafe trait Strategy: Send {
         true
     }
 
+    /// How much fresh memory [`Heap::reserve`](crate::Heap::reserve) maps so
+    /// that `bytes` of it are usable, e.g. with room to align to the
+    /// strategy's own page.
+    fn reserve_bytes(&self, bytes: usize) -> usize {
+        bytes
+    }
+
     /// A block for `layout` (`layout.size() > 0`).
     fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail>;
 
@@ -458,6 +465,10 @@ unsafe impl Strategy for SizeClass {
 
     fn is_live(&self, ptr: NonNull<u8>) -> bool {
         self.block(ptr.addr().get()).is_some()
+    }
+
+    fn reserve_bytes(&self, bytes: usize) -> usize {
+        bytes.saturating_add(self.slack)
     }
 
     fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {

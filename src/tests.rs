@@ -596,6 +596,10 @@ fn strategy_pages_larger_than_os_pages() {
     let pages = s.free_pages + s.span_pages + s.run_bytes / page;
     let lost = s.plain_bytes - pages * page;
     assert!(lost < 2 * page, "{lost} bytes not usable");
+    // `reserve` maps enough to hold a whole page too.
+    let heap = Heap::with_backend::<Plain>(SizeClass::with_page_size(page), Default::default());
+    heap.reserve(page).unwrap();
+    assert!(heap.stats().free_pages >= 1);
 }
 
 #[cfg(all(unix, not(miri)))]
@@ -986,6 +990,34 @@ mod linux {
             0
         });
         assert_eq!(exit_code(st), 0);
+    }
+
+    /// Number of open `memfd_secret` files.
+    fn secret_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .filter(|t| t.to_string_lossy().contains("secretmem"))
+            .count()
+    }
+
+    /// A fork child closes every region's `memfd_secret` file right away,
+    /// including those of a heap it never touches.
+    #[test]
+    fn fork_child_closes_heap_memfds() {
+        if !memfd_secret_available() {
+            return;
+        }
+        let heap = Heap::with_backend::<MemfdSecret>(SizeClass::new(), PoolConfig::default());
+        let l = Layout::from_size_align(64, 8).unwrap();
+        let Ok(p) = heap.allocate(l) else {
+            eprintln!("memfd_secret mapping refused (RLIMIT_MEMLOCK?), skipping");
+            return;
+        };
+        assert!(secret_fds() > 0);
+        let st = in_child(|| secret_fds() as i32);
+        assert_eq!(exit_code(st), 0);
+        unsafe { heap.deallocate(p.cast(), l) };
     }
 
     /// A `memfd_secret` region grows in place: each extension maps the next
