@@ -1023,7 +1023,8 @@ mod linux {
     /// Stress test for the window between creating or mapping a region's
     /// file and the fork handlers seeing it: one thread keeps creating heaps
     /// while this one forks, and no child may hold a `memfd_secret` file or
-    /// mapping. Slow (tens of seconds), so run with `--ignored`.
+    /// mapping. Mainly covers the file window: the mapping window is hit
+    /// about once in 30000 forks. About 5 s in release; run with `--ignored`.
     #[test]
     #[ignore]
     fn fork_never_races_memfd_creation_or_mapping() {
