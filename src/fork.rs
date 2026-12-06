@@ -6,9 +6,18 @@
 //! Pool creation holds [`CREATE`], which `prepare` takes first, so a pool cannot
 //! appear (and map regions) between `prepare` and the fork.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 static CREATE: Mutex<()> = Mutex::new(());
+
+/// Bumped in every fork child. A heap whose regions belong to an older
+/// generation resets itself before its next use.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// Held while a pool is created and published.
 pub(crate) fn creating() -> MutexGuard<'static, ()> {
@@ -19,7 +28,8 @@ pub(crate) fn creating() -> MutexGuard<'static, ()> {
 mod imp {
     use super::CREATE;
     use crate::POOLS;
-    use crate::pool::Inner;
+    use crate::heap::Inner;
+    use crate::strategy::SizeClass;
     use crate::sys::{Registry, registry};
     use core::cell::UnsafeCell;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +37,7 @@ mod imp {
 
     type Guards = (
         MutexGuard<'static, ()>,
-        [Option<MutexGuard<'static, Inner>>; 4],
+        [Option<MutexGuard<'static, Inner<SizeClass>>>; 4],
         MutexGuard<'static, Registry>,
     );
 
@@ -55,6 +65,7 @@ mod imp {
     }
     extern "C" fn child() {
         // SAFETY: as in parent.
+        super::GENERATION.fetch_add(1, Ordering::AcqRel);
         if let Some((create, mut pools, mut sys)) = unsafe { (*HELD.0.get()).take() } {
             pools
                 .iter_mut()

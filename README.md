@@ -4,18 +4,21 @@ A Rust [`Allocator`](https://doc.rust-lang.org/std/alloc/trait.Allocator.html) f
 
 **Status: prototype, not published.**
 
-`SecretAlloc` is a zero-sized handle (like `Global`) to a process-wide pool of secret memory:
+Layers, bottom up:
 
-- every freed byte is zeroed, including the old block when a `Vec` grows and moves;
-- pages come from Linux `memfd_secret` when available (removed from the kernel direct map, never swapped), then `mlock`ed anonymous pages, and only if allowed, ordinary pages;
-- pool pages are excluded from core dumps and are not inherited by `fork` children.
+- `sys`: one page-granular allocator per OS mechanism (`memfd_secret`, `mlock`, `VirtualLock`, plain pages) and `sys::Best`, which picks the strongest that works.
+- `Heap<S>`: secret regions, each one contiguous reservation that grows in place from its start, plus a pluggable `Strategy` that lays out blocks (default: `SizeClass`). The heap does all zeroing, locking and fork handling.
+- `SliceAlloc` (a strategy over your own buffer) and `ZeroOnDealloc<A>` (zero-on-free for any allocator).
+- `SecretAlloc`: a zero-sized handle (like `Global`) to a process-wide `Heap` per backend.
+
+Every freed byte is zeroed, including the old block when a `Vec` grows and moves. Pages are excluded from core dumps where the OS allows and are not inherited by `fork` children.
 
 Needs Rust 1.100 (stable `Allocator` trait).
 
 Notes:
 
 - A live `memfd_secret` mapping blocks hibernation, and pools keep their regions, so a process that used `memfd_secret` blocks hibernation until it exits.
-- Since Linux 7.3 (and stable backports) `memfd_secret` pages are charged to the user's `RLIMIT_MEMLOCK` when first touched, and an access past the limit is `SIGBUS`. The pool prefaults every region from the kernel side, so running out shows up as a failed allocation (or a fallback) instead.
+- Since Linux 7.3 (and stable backports) `memfd_secret` pages are charged to the user's `RLIMIT_MEMLOCK` when first touched, and an access past the limit is `SIGBUS`. Heaps prefault every extension from the kernel side, so running out shows up as a failed allocation (or a fallback) instead.
 
 ## License
 

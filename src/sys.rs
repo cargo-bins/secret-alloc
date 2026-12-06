@@ -1,7 +1,8 @@
 //! OS page allocators: one type per mechanism, plus [`Best`] on top of them.
 //!
 //! Every allocation is its own mapping, rounded up to whole pages, with a
-//! `PROT_NONE` guard page on each side. It is zeroed before it is unmapped,
+//! `PROT_NONE` guard page on each side and spare address space after it, so
+//! that it can grow in place by committing more (no copy). It is zeroed before it is unmapped,
 //! and its tail is zeroed when it shrinks. These are page-granular: use them
 //! for large buffers, or as the memory under a pooling strategy such as
 //! [`SecretAlloc`](crate::SecretAlloc).
@@ -42,7 +43,7 @@ impl Registry {
 
     #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
     pub(crate) fn reset_after_fork(&mut self) {
-        for m in &self.live {
+        for m in &mut self.live {
             m.tombstone();
         }
         // Capacity was reserved in `map`.
@@ -58,7 +59,7 @@ impl Registry {
         let dead_needed = self.live.len() + 1;
         self.dead.try_reserve(dead_needed).map_err(|_| AllocError)?;
         // Under the lock, so a fork cannot happen between mapping and recording.
-        let m = Mapping::new(len, kind, true).map_err(|e| {
+        let m = Mapping::new(len, reserve_for(len), kind, true).map_err(|e| {
             if kind == BackingKind::MemfdSecret
                 && (e.kind() == std::io::ErrorKind::Unsupported
                     || e.raw_os_error() == Some(libc::EPERM))
@@ -98,9 +99,34 @@ impl Registry {
     fn len_of(&self, addr: usize) -> Option<usize> {
         self.find(addr).ok().map(|i| self.live[i].len)
     }
+
+    /// Make the mapping at `addr` at least `want` bytes long in place, by
+    /// committing more of its reservation. Returns the new length.
+    fn extend(&mut self, addr: usize, want: usize) -> Option<usize> {
+        let i = self.find(addr).ok()?;
+        let m = &mut self.live[i];
+        if want > m.len {
+            let add = (want - m.len).checked_next_multiple_of(page_size())?;
+            m.grow(add).ok()?;
+        }
+        Some(m.len)
+    }
 }
 
 static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Address space reserved for an allocation of `len` bytes, so that it can
+/// grow in place: four times the size (at least 1 MiB) on 64-bit targets,
+/// where unused address space costs nothing; exactly `len` elsewhere.
+fn reserve_for(len: usize) -> usize {
+    if usize::BITS >= 64 && !cfg!(miri) {
+        len.saturating_mul(4)
+            .max(1 << 20)
+            .next_multiple_of(page_size())
+    } else {
+        len
+    }
+}
 
 fn wipe(p: *mut u8, len: usize) {
     if len != 0 {
@@ -156,10 +182,11 @@ unsafe fn grow(
     new: Layout,
     zeroed: bool,
 ) -> Result<NonNull<[u8]>, AllocError> {
+    // In place: within the committed part, or by committing more of the
+    // reservation (zero, and no copy left behind).
     if old.size() != 0
         && ptr.addr().get().is_multiple_of(new.align())
-        && let Some(len) = registry().len_of(ptr.addr().get())
-        && new.size() <= len
+        && let Some(len) = registry().extend(ptr.addr().get(), new.size())
     {
         if zeroed {
             // The caller may have used the excess we handed out.

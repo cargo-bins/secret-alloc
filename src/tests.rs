@@ -1,17 +1,20 @@
 use super::*;
-use crate::pool::Pool;
 
 /// Test data only; never a real secret.
 const PATTERN: u8 = 0xA5;
 
 /// Pool-logic tests use ordinary pages: on newer kernels memfd_secret is
 /// charged per user, and parallel tests would eat each other's budget.
+fn pool_new(cfg: PoolConfig, kinds: &[BackingKind], min: BackingKind) -> Pool {
+    Pool::from_parts(cfg, kinds, min, SizeClass::new())
+}
+
 fn plain() -> Pool {
-    Pool::new(PoolConfig::default(), Plain::KINDS, Plain::DEFAULT_MIN)
+    pool_new(PoolConfig::default(), Plain::KINDS, Plain::DEFAULT_MIN)
 }
 
 fn auto(cfg: PoolConfig) -> Pool {
-    Pool::new(cfg, Auto::KINDS, Auto::DEFAULT_MIN)
+    pool_new(cfg, Auto::KINDS, Auto::DEFAULT_MIN)
 }
 
 fn zero(pool: &Pool, addr: usize, len: usize) -> bool {
@@ -49,16 +52,18 @@ fn allocate_zeroed_and_reuse_is_zero() {
 }
 
 #[test]
-fn dealloc_wipes_whole_slot_not_just_layout() {
+fn exact_length_is_handed_out_and_wiped() {
     let pool = plain();
     let l = Layout::from_size_align(20, 1).unwrap();
     let p = pool.allocate(l).unwrap();
-    assert_eq!(p.len(), 32);
+    // No excess: the caller can never write past what the heap wipes.
+    assert_eq!(p.len(), 20);
     let addr = p.cast::<u8>().addr().get();
     unsafe {
-        p.cast::<u8>().as_ptr().write_bytes(PATTERN, 32);
+        p.cast::<u8>().as_ptr().write_bytes(PATTERN, 20);
         pool.deallocate(p.cast(), l);
     }
+    // The whole 32-byte slot is zero again.
     assert!(zero(&pool, addr, 32));
 }
 
@@ -317,12 +322,22 @@ fn sys_plain_wipes_on_shrink_and_grows() {
         assert_eq!(r.cast::<u8>(), base, "grows in place within the page");
         assert!(r.as_ref()[..10].iter().all(|b| *b == PATTERN));
         assert!(r.as_ref()[10..100].iter().all(|b| *b == 0));
-        // Past the mapping: moves, keeps the data.
+        // Past the committed pages: commits more of the reservation in place
+        // (the heap mock under Miri reserves nothing extra, so it moves there).
         let big = Layout::from_size_align(page + 1, 8).unwrap();
         let m = a.grow(base, l, big).unwrap();
-        assert_ne!(m.cast::<u8>(), base);
+        if !cfg!(miri) {
+            assert_eq!(m.cast::<u8>(), base, "grows into its reservation");
+        }
         assert!(m.as_ref()[..10].iter().all(|b| *b == PATTERN));
-        a.deallocate(m.cast(), big);
+        assert!(m.as_ref()[page..].iter().all(|b| *b == 0));
+        // Past the reservation: moves, keeps the data.
+        let huge =
+            Layout::from_size_align(if cfg!(miri) { 3 * page } else { 64 << 20 }, 8).unwrap();
+        let h = a.grow(m.cast(), big, huge).unwrap();
+        assert_ne!(h.cast::<u8>(), m.cast::<u8>());
+        assert!(h.as_ref()[..10].iter().all(|b| *b == PATTERN));
+        a.deallocate(h.cast(), huge);
     }
     let mut v: Vec<u8, sys::Plain> = Vec::new_in(sys::Plain);
     v.extend_from_slice(b"test pattern, not a secret");
@@ -395,6 +410,147 @@ fn zero_on_dealloc_wipes_every_block() {
     assert!(inner.frees.get() >= 5);
 }
 
+#[test]
+fn newest_region_grows_in_place_and_blocks_grow_with_it() {
+    let pg = plain().lock().page_size();
+    let pool = pool_new(
+        PoolConfig {
+            chunk_bytes: Some(pg),
+            region_bytes: Some(256 * pg),
+            ..Default::default()
+        },
+        Plain::KINDS,
+        BackingKind::Plain,
+    );
+    // A block at the end of the newest region grows by committing more of the
+    // region: no copy, however far it grows (within the reservation).
+    let mut v: Vec<u8, _> = Vec::with_capacity_in(pg, &pool);
+    v.resize(pg, PATTERN);
+    let p0 = v.as_ptr();
+    for pages in [2, 5, 17, 64] {
+        v.reserve_exact(pages * pg - v.len());
+        v.resize(pages * pg, PATTERN);
+        assert_eq!(v.as_ptr(), p0, "moved at {pages} pages");
+    }
+    assert_eq!(pool.lock().stats().regions, 1);
+    // Small blocks and more runs keep using the same contiguous region.
+    let w: Vec<Vec<u8, _>> = (0..20)
+        .map(|i| {
+            let mut x = Vec::with_capacity_in(i * 300 + 1, &pool);
+            x.push(1);
+            x
+        })
+        .collect();
+    assert_eq!(pool.lock().stats().regions, 1);
+    drop((v, w));
+    assert!(pool.lock().all_free_memory_zero());
+    // Past the reservation: a second region.
+    let big = Layout::from_size_align(300 * pg, 8).unwrap();
+    let b = pool.allocate(big).unwrap();
+    assert_eq!(pool.lock().stats().regions, 2);
+    unsafe { pool.deallocate(b.cast(), big) };
+}
+
+/// A strategy that keeps its free list inside freed blocks, like many
+/// general-purpose allocators: the heap must still zero what it hands out.
+#[derive(Default)]
+struct InBandFreeList {
+    mem: Vec<NonNull<[u8]>>,
+    next: usize,
+    end: usize,
+    /// Free 64-byte blocks; the link is also written into the block.
+    free: Vec<usize>,
+}
+
+const BLOCK: usize = 64;
+
+unsafe impl Send for InBandFreeList {}
+
+unsafe impl Strategy for InBandFreeList {
+    fn add(&mut self, mem: NonNull<[u8]>) -> Result<(), Fail> {
+        let start = mem.cast::<u8>().addr().get();
+        self.mem.push(mem);
+        if self.end != start {
+            self.next = start;
+        }
+        self.end = start + mem.len();
+        Ok(())
+    }
+    fn is_live(&self, _: NonNull<u8>) -> bool {
+        true
+    }
+    fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
+        if layout.size() > BLOCK || layout.align() > BLOCK {
+            return Err(Fail::No);
+        }
+        let addr = match self.free.pop() {
+            Some(a) => a,
+            None if self.end - self.next >= BLOCK => {
+                self.next += BLOCK;
+                self.next - BLOCK
+            }
+            None => return Err(Fail::NeedMemory(BLOCK)),
+        };
+        let m = self
+            .mem
+            .iter()
+            .find(|m| addr.wrapping_sub(m.cast::<u8>().addr().get()) < m.len())
+            .unwrap();
+        // Provenance from the memory the heap handed over.
+        let base = m.cast::<u8>();
+        Ok(unsafe { base.add(addr - base.addr().get()) })
+    }
+    unsafe fn deallocate(&mut self, ptr: NonNull<u8>, layout: Layout) {
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), layout.size()) };
+        assert!(bytes.iter().all(|b| *b == 0), "heap must wipe before free");
+        // Metadata in the freed block.
+        unsafe { ptr.as_ptr().write_bytes(0xEE, BLOCK) };
+        self.free.push(ptr.addr().get());
+    }
+    fn forget_all(&mut self) {
+        core::mem::forget(core::mem::take(&mut self.mem));
+        core::mem::forget(core::mem::take(&mut self.free));
+    }
+}
+
+#[test]
+fn heap_zeroes_for_strategies_with_in_band_metadata() {
+    let heap = Heap::with_backend::<Plain>(InBandFreeList::default(), PoolConfig::default());
+    let l = Layout::from_size_align(48, 8).unwrap();
+    let a = heap.allocate(l).unwrap();
+    unsafe {
+        a.cast::<u8>().as_ptr().write_bytes(PATTERN, 48);
+        heap.deallocate(a.cast(), l);
+    }
+    // Same block again, now holding the strategy's metadata.
+    let z = heap.allocate_zeroed(l).unwrap();
+    assert_eq!(z.cast::<u8>(), a.cast::<u8>());
+    assert!(unsafe { z.as_ref() }.iter().all(|b| *b == 0));
+    unsafe { heap.deallocate(z.cast(), l) };
+    // No in-place resizing: grows by copy + wipe through the heap.
+    let mut v: Vec<u8, _> = Vec::new_in(&heap);
+    v.extend_from_slice(b"test pattern");
+    v.extend_from_slice(b" more");
+    assert_eq!(&v[..], b"test pattern more");
+}
+
+#[test]
+fn slice_alloc_wipes_its_buffer() {
+    let mut buf = [core::mem::MaybeUninit::new(PATTERN); 8192];
+    {
+        let a = SliceAlloc::new(&mut buf, SizeClass::with_page_size(512)).unwrap();
+        let mut v: Vec<u8, _> = Vec::new_in(&a);
+        v.extend_from_slice(b"test pattern, not a secret");
+        v.resize(1500, PATTERN);
+        let b = Box::new_in([PATTERN; 40], &a);
+        assert_eq!(v.len(), 1500);
+        drop(b);
+        // Never grows past the buffer.
+        assert!(try_vec_with_capacity::<u8, _>(16 * 1024, &a).is_err());
+    }
+    assert!(buf.iter().all(|b| unsafe { b.assume_init() } == 0));
+}
+
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux {
     use super::*;
@@ -447,7 +603,7 @@ mod linux {
     #[test]
     fn fixed_backends_never_fall_back() {
         let only = |kinds: &'static [BackingKind], cfg: PoolConfig| {
-            let pool = Pool::new(cfg, kinds, kinds[0]);
+            let pool = pool_new(cfg, kinds, kinds[0]);
             let ok = try_vec_with_capacity::<u8, _>(8, &pool).is_ok();
             (ok, pool.lock().backing_kind())
         };
@@ -548,10 +704,11 @@ mod linux {
             };
             let fill = |v: &mut Vec<u8, &Pool>| v.resize(v.capacity(), PATTERN);
 
-            // memfd_secret only: at most 64 KiB worth (four 16 KiB regions), then
-            // Err (never SIGBUS). With a fresh user budget, exactly four fit; as an
-            // ordinary user, other processes may already hold part of it.
-            let pool = Pool::new(chunk.clone(), MemfdSecret::KINDS, BackingKind::MemfdSecret);
+            // memfd_secret only: at most 64 KiB worth, committed 16 KiB at a time
+            // into one contiguous region (3-page blocks pack: five fit), then
+            // Err (never SIGBUS). With a fresh user budget, exactly five fit; as
+            // an ordinary user, other processes may already hold part of it.
+            let pool = pool_new(chunk.clone(), MemfdSecret::KINDS, BackingKind::MemfdSecret);
             let mut held = Vec::new();
             for _ in 0..16 {
                 match try_vec_with_capacity::<u8, _>(12 * 1024, &pool) {
@@ -562,7 +719,7 @@ mod linux {
                     Err(_) => break,
                 }
             }
-            if held.len() > 4 || (fresh_user && held.len() != 4) {
+            if held.len() > 5 || (fresh_user && held.len() != 5) {
                 return 12;
             }
             drop(held);
@@ -689,6 +846,39 @@ mod linux {
         unsafe { sys::Plain.deallocate(p, l) };
     }
 
+    /// A heap that is not one of the process-wide pools resets itself on its
+    /// first use in a fork child.
+    #[test]
+    fn user_heaps_reset_lazily_after_fork() {
+        let heap = Heap::with_backend::<Plain>(SizeClass::new(), PoolConfig::default());
+        let l = Layout::from_size_align(64, 8).unwrap();
+        let p = heap.allocate(l).unwrap().cast::<u8>();
+        unsafe { p.as_ptr().write_bytes(PATTERN, 64) };
+        let addr = p.addr().get();
+        let st = in_child(|| {
+            unsafe { heap.deallocate(p, l) };
+            let s = heap.stats();
+            if s.regions != 0 || s.dead_bytes == 0 || s.foreign_frees != 0 {
+                return 40;
+            }
+            if maps_perms(addr).as_deref() != Some("---p") {
+                return 41;
+            }
+            let q = heap.allocate(l).unwrap();
+            if q.cast::<u8>().addr().get() == addr {
+                return 42;
+            }
+            0
+        });
+        assert_eq!(exit_code(st), 0);
+        assert!(
+            unsafe { core::slice::from_raw_parts(p.as_ptr(), 64) }
+                .iter()
+                .all(|b| *b == PATTERN)
+        );
+        unsafe { heap.deallocate(p, l) };
+    }
+
     fn maps_perms(addr: usize) -> Option<String> {
         let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
         maps.lines().find_map(|l| {
@@ -714,7 +904,7 @@ mod linux {
             cases.push((MemfdSecret::KINDS, BackingKind::MemfdSecret, true, "rw-s"));
         }
         for (kinds, min, guard, perms) in cases {
-            let pool = Pool::new(
+            let pool = pool_new(
                 PoolConfig {
                     chunk_bytes: Some(pg),
                     no_guard_pages: !guard,

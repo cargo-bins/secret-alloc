@@ -1,35 +1,43 @@
-//! Prototype secret allocator.
+//! Prototype secret allocator, in layers:
 //!
-//! [`SecretAlloc<B>`] is a zero-sized [`Allocator`]; each backend `B` has its
-//! own process-wide pool. Every freed byte is zeroed, reallocation never leaves
-//! an un-zeroed copy behind, and pages come from the backend's OS memory:
+//! 1. **[`sys`]: OS mechanisms**, one page-granular [`Allocator`] each, plus
+//!    [`sys::Best`] which picks the strongest that works:
 //!
-//! | backend | tries | default minimum |
-//! |---|---|---|
-//! | [`Auto`] (default) | `memfd_secret`, then `mlock`, then plain | `Mlocked` |
-//! | [`MemfdSecret`] | `memfd_secret` only | — |
-//! | [`Mlocked`] | `mlock`ed anonymous pages only | — |
-//! | [`Plain`] | ordinary pages (zero on free only) | — |
+//!    | platform | mechanisms |
+//!    |---|---|
+//!    | Linux | `sys::MemfdSecret`, `sys::Mlock`, [`sys::Plain`] |
+//!    | macOS, FreeBSD, DragonFly, NetBSD, OpenBSD | `sys::Mlock`, [`sys::Plain`] |
+//!    | Windows | `sys::VirtualLock`, [`sys::Plain`] |
 //!
-//! [`PoolConfig::min_backing`] sets the weakest backing a pool may use.
+//!    Elsewhere (and under Miri) a heap mock that reports
+//!    [`BackingKind::Plain`] is used.
+//! 2. **[`Heap<S>`]: regions + a [`Strategy`].** Each region is one contiguous
+//!    reservation, committed lazily from its start; the newest region grows in
+//!    place, so large blocks stay contiguous and can grow without a copy. The
+//!    heap does all zeroing, the lock and fork handling; the strategy (the
+//!    default [`SizeClass`], or your own) only lays out blocks.
+//! 3. **Wrappers for other memory:** [`SliceAlloc`] runs a strategy over a
+//!    buffer you provide; [`ZeroOnDealloc`] adds zero-on-free to any
+//!    allocator (giving up in-place grow/shrink).
+//! 4. **[`SecretAlloc<B>`]**: a zero-sized handle to one process-wide
+//!    `Heap<SizeClass>` per backend `B`:
 //!
-//! Underneath, [`sys`] exposes the OS mechanisms themselves as page-granular
-//! allocators, one type each, plus [`sys::Best`] which picks the strongest
-//! that works:
+//!    | backend | tries | default minimum |
+//!    |---|---|---|
+//!    | [`Auto`] (default) | `memfd_secret`, then `mlock`, then plain | `Mlocked` |
+//!    | [`MemfdSecret`] | `memfd_secret` only | — |
+//!    | [`Mlocked`] | `mlock`ed anonymous pages only | — |
+//!    | [`Plain`] | ordinary pages (zero on free only) | — |
 //!
-//! | platform | mechanisms |
-//! |---|---|
-//! | Linux | `sys::MemfdSecret`, `sys::Mlock`, [`sys::Plain`] |
-//! | macOS, FreeBSD, DragonFly, NetBSD, OpenBSD | `sys::Mlock`, [`sys::Plain`] |
-//! | Windows | `sys::VirtualLock`, [`sys::Plain`] |
+//!    [`PoolConfig::min_backing`] sets the weakest backing a pool may use.
 //!
-//! Elsewhere (and under Miri) a heap mock that reports [`BackingKind::Plain`]
-//! is used.
+//! Every byte handed out is zeroed before it is reused, and reallocation never
+//! leaves an unzeroed copy behind.
 //!
 //! Do not register it as `#[global_allocator]`: `RLIMIT_MEMLOCK` is far too
 //! small for a whole process.
 //!
-//! A live `memfd_secret` mapping blocks hibernation, and pools never return
+//! A live `memfd_secret` mapping blocks hibernation, and heaps never return
 //! their regions, so a process that used `memfd_secret` blocks hibernation
 //! until it exits.
 
@@ -41,14 +49,20 @@ use std::sync::OnceLock;
 
 mod backing;
 mod fork;
-mod pool;
+mod heap;
+mod slice;
+mod strategy;
 pub mod sys;
 #[cfg(test)]
 mod tests;
 mod wrap;
 
 pub use backing::BackingKind;
-use pool::Pool;
+pub use heap::Heap;
+pub use slice::SliceAlloc;
+pub use strategy::{Fail, SizeClass, Strategy};
+
+pub(crate) type Pool = Heap<SizeClass>;
 pub use wrap::ZeroOnDealloc;
 
 #[derive(Clone, Debug, Default)]
@@ -60,8 +74,12 @@ pub struct PoolConfig {
     pub reserve_bytes: usize,
     /// Disable the `PROT_NONE` page before and after every region.
     pub no_guard_pages: bool,
-    /// Size of each new region when the pool grows (default 64 KiB).
+    /// How much to commit at a time when the pool needs memory (default 64 KiB).
     pub chunk_bytes: Option<usize>,
+    /// Address space reserved per region, committed lazily from its start
+    /// (default 1 GiB on 64-bit targets, 16 MiB elsewhere). The newest region
+    /// grows in place until this is used up.
+    pub region_bytes: Option<usize>,
     /// Called, after the pool lock is released, each time the pool starts
     /// using a backing weaker than any it used before and weaker than its
     /// first choice (so at most twice for [`Auto`]; again in a fork child).
@@ -170,7 +188,8 @@ fn pool<B: Backend>() -> &'static Pool {
 /// creation lock, so `fork` never sees a half-created pool.
 fn new_pool<B: Backend>(cfg: impl FnOnce() -> PoolConfig) -> &'static Pool {
     let _creating = fork::creating();
-    POOLS[B::INDEX].get_or_init(|| Pool::new(cfg(), B::KINDS, B::DEFAULT_MIN))
+    POOLS[B::INDEX]
+        .get_or_init(|| Pool::from_parts(cfg(), B::KINDS, B::DEFAULT_MIN, SizeClass::new()))
 }
 
 macro_rules! backends {

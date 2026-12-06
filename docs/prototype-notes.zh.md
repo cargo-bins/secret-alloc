@@ -57,9 +57,17 @@
 - 第二轮 review：`mremap(MREMAP_FIXED)` 会先拆掉目标再可能失败（ENOMEM），这时预留区中间可能已有空洞，只拆两个 guard page、泄漏中间那段地址（不占内存）；`/dev/zero` 打不开（不存在或无权限）时当作不支持 memfd_secret（第三轮：仍然每个区域打开一次，进程级 fd 可能被别人 close/dup2 掉，导致“清零”读到别的数据；EMFILE 之类的临时错误也不能永久关掉 memfd_secret）；fork 测试的 SIGSEGV 改在孙进程里触发（也覆盖了第二代 fork 的重置）；`dead` 在映射时预留容量，fork 子进程里不再分配。
 - 设计注意：活着的 memfd_secret 映射会阻止休眠，池不归还区域，所以用过 memfd_secret 的进程退出前都会阻止休眠。
 
+## 分层重构（PR #1 review，2026-12-06）
+
+- `sys`：每种 OS 机制一个页粒度 Allocator（Linux `MemfdSecret`/`Mlock`，macOS/BSD `Mlock`，Windows `VirtualLock`，各平台 `Plain`），上面是 `Best`/`BestOrPlain`。每次分配独立映射、带 guard page，后面预留空余地址，grow 时原地提交更多页。
+- Region：一段连续预留地址，从头按需提交；最新的 region 原地扩展，大块保持连续、在末尾时可以不复制地变大。memfd_secret 的文件大小只能设置一次（secretmem 拒绝改大小，`ftruncate` 返回 EINVAL），所以预留时就把文件设成整段大小，扩展时按偏移映射新的部分、预缺页再 mremap 到位；页只有在被访问时才分配、计费。
+- `Strategy`：可插拔的布局策略（默认 `SizeClass`）。`Heap<S>` 负责内存、锁、fork 和所有清零：只交出请求的长度，释放前清零，原地缩小后清尾，策略不能原地 grow/shrink 时退回到“分配 + 复制 + 清零”。把空闲链表写在空闲块里的策略设 `FREE_IS_ZERO = false`，`allocate_zeroed` 会补清零。
+- `SliceAlloc`：在调用者给的缓冲区上跑策略，drop 时清零整块缓冲区。`ZeroOnDealloc<A>`：给任意 Allocator 加释放清零，代价是没有原地 grow/shrink。
+- fork：进程级池仍在 fork 子进程里立即重置；用户自建的 `Heap` 在子进程里第一次使用时按 fork 代数惰性重置（fork 时不能有别的线程正在用它）。
+
 ## 没做
 
-macOS/Windows/BSD backing（目前非 Linux 用堆 mock，报告 Plain）、mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性扫描、loom、`with_secret` 闭包 API。
+mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性扫描、loom、`with_secret` 闭包 API。
 
 ## 粗测（release，memfd_secret）
 
