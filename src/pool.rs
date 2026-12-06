@@ -580,6 +580,7 @@ impl Inner {
     /// without munmap and fence their addresses off. Avoids the global heap
     /// where it can (one free child of a multithreaded parent may not be safe
     /// for every global allocator): metadata is moved or leaked, not freed.
+    #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
     pub(crate) fn reset_after_fork(&mut self) {
         for r in &self.regions {
             // If this fails, map_region refuses new regions that overlap.

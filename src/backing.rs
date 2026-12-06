@@ -54,6 +54,7 @@ impl Mapping {
     /// `PROT_NONE` placeholder there so the address range is never reused and
     /// stale pointers fault instead of hitting a new allocation. Returns false
     /// if the placeholder could not be mapped (e.g. ENOMEM).
+    #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
     pub(crate) fn tombstone(&self) -> bool {
         imp::tombstone(self)
     }
@@ -64,14 +65,28 @@ impl Mapping {
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+/// Unix: `mmap` + `mlock`, `memfd_secret` on Linux. Fork safety needs a way to
+/// keep regions out of children (`MADV_DONTFORK` / `minherit`).
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ),
+    not(miri)
+))]
 mod imp {
     use super::*;
     use core::ptr::null_mut;
     use libc::{
-        MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED,
-        PROT_NONE, PROT_READ, PROT_WRITE, c_int, c_void,
+        MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, c_int, c_void,
     };
+    #[cfg(target_os = "linux")]
+    use libc::{MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_SHARED};
+    #[cfg(target_os = "linux")]
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     pub(super) fn page_size() -> usize {
@@ -105,21 +120,15 @@ mod imp {
         // SAFETY: area..area+area_len is ours.
         let data = unsafe { area.add(g) };
         let r = match kind {
+            #[cfg(target_os = "linux")]
             BackingKind::MemfdSecret => unsafe { map_memfd_secret(data, len) },
+            #[cfg(not(target_os = "linux"))]
+            BackingKind::MemfdSecret => Err(Fill::Intact(io::ErrorKind::Unsupported.into())),
             BackingKind::Mlocked => unsafe { make_rw(data, len, true) }.map_err(Fill::Intact),
             BackingKind::Plain => unsafe { make_rw(data, len, false) }.map_err(Fill::Intact),
         };
-        // memfd_secret VMAs already get VM_DONTDUMP from the kernel; harmless to repeat.
-        // MADV_DONTFORK (not WIPEONFORK) for every kind: WIPEONFORK does not work on the
-        // shared memfd_secret mapping, and one rule for all kinds keeps fork handling simple.
         // SAFETY: data..data+len is a mapping we own.
-        let r = r.and_then(|()| unsafe {
-            libc::madvise(data.cast(), len, libc::MADV_DONTDUMP);
-            if libc::madvise(data.cast(), len, libc::MADV_DONTFORK) != 0 {
-                return Err(Fill::Intact(io::Error::last_os_error()));
-            }
-            Ok(())
-        });
+        let r = r.and_then(|()| unsafe { no_dump_no_fork(data, len) }.map_err(Fill::Intact));
         match r {
             Ok(()) => {}
             Err(Fill::Intact(e)) => {
@@ -150,11 +159,43 @@ mod imp {
         })
     }
 
+    /// Keep the pages out of core dumps (best effort) and out of fork children
+    /// (required: see `fork`).
+    unsafe fn no_dump_no_fork(data: *mut u8, len: usize) -> io::Result<()> {
+        let ok = |r: c_int| {
+            if r == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        cfg_select! {
+            target_os = "linux" => unsafe {
+                // memfd_secret VMAs already get VM_DONTDUMP from the kernel; harmless
+                // to repeat. MADV_DONTFORK (not WIPEONFORK) for every kind:
+                // WIPEONFORK does not work on the shared memfd_secret mapping, and
+                // one rule for all kinds keeps fork handling simple.
+                libc::madvise(data.cast(), len, libc::MADV_DONTDUMP);
+                ok(libc::madvise(data.cast(), len, libc::MADV_DONTFORK))
+            }
+            target_vendor = "apple" => unsafe {
+                // No core-dump exclusion on Darwin.
+                ok(libc::minherit(data.cast(), len, libc::VM_INHERIT_NONE))
+            }
+            any(target_os = "freebsd", target_os = "dragonfly") => unsafe {
+                libc::madvise(data.cast(), len, libc::MADV_NOCORE);
+                ok(libc::minherit(data.cast(), len, libc::INHERIT_NONE))
+            }
+            _ => unsafe { ok(libc::minherit(data.cast(), len, libc::MAP_INHERIT_NONE)) }
+        }
+    }
+
     /// How a failed fill left the placeholder.
     enum Fill {
         /// Untouched: the whole area can be unmapped.
         Intact(io::Error),
         /// Possibly partly unmapped (failed mremap).
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         Hole(io::Error),
     }
 
@@ -175,6 +216,7 @@ mod imp {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     unsafe fn map_memfd_secret(data: *mut u8, len: usize) -> Result<(), Fill> {
         let tmp = unsafe { map_memfd_secret_tmp(len) }.map_err(Fill::Intact)?;
         // Move it over the placeholder in one step. mremap unmaps the target before
@@ -192,6 +234,7 @@ mod imp {
 
     /// A prefaulted memfd_secret mapping of `len` bytes at a kernel-chosen address.
     /// A failure leaves nothing behind.
+    #[cfg(target_os = "linux")]
     unsafe fn map_memfd_secret_tmp(len: usize) -> io::Result<*mut u8> {
         // Opened per region: a process-wide fd could be closed or replaced behind
         // our back (closefrom, close_range, dup2), and one transient error (EMFILE)
@@ -235,6 +278,7 @@ mod imp {
     }
 
     /// Opens `/dev/zero` without touching the heap.
+    #[cfg(target_os = "linux")]
     fn dev_zero() -> io::Result<OwnedFd> {
         // SAFETY: plain open of a constant path.
         let fd = unsafe { libc::open(c"/dev/zero".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
@@ -251,6 +295,7 @@ mod imp {
     /// returns EAGAIN. MADV_POPULATE_WRITE is EINVAL on secretmem (no GUP). So
     /// touch every page from the kernel by reading /dev/zero into it: a failed
     /// fault there is just EFAULT. Pages are zero either way.
+    #[cfg(target_os = "linux")]
     unsafe fn prefault(zero: c_int, p: *mut u8, len: usize) -> io::Result<()> {
         let mut done = 0;
         while done < len {
@@ -274,13 +319,18 @@ mod imp {
 
     pub(super) fn tombstone(m: &Mapping) -> bool {
         // NOREPLACE: only fill the hole DONTFORK left; never replace anything.
+        // Elsewhere the address is only a hint, which never replaces either.
+        #[cfg(target_os = "linux")]
+        let flags = MAP_FIXED_NOREPLACE | MAP_NORESERVE;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
         // SAFETY: only maps where nothing is mapped.
         let at = m.base.as_ptr();
-        match unsafe { placeholder(at, m.len, MAP_FIXED_NOREPLACE | MAP_NORESERVE) } {
+        match unsafe { placeholder(at, m.len, flags) } {
             Ok(p) if p == at => true,
             Ok(p) => {
-                // Before Linux 4.17 the flag is only a hint and the kernel may
-                // have put the placeholder elsewhere.
+                // The kernel put it elsewhere (a plain hint, or before Linux 4.17
+                // where NOREPLACE is only a hint too).
                 // SAFETY: p is the mapping just created.
                 unsafe { libc::munmap(p.cast(), m.len) };
                 false
@@ -290,8 +340,89 @@ mod imp {
     }
 }
 
-/// Miri / non-Linux mock: heap memory reported as `Plain`.
-#[cfg(any(not(target_os = "linux"), miri))]
+/// Windows: `VirtualAlloc`, plus `VirtualLock` for `Mlocked`. No fork.
+#[cfg(all(windows, not(miri)))]
+mod imp {
+    use super::*;
+    use core::ptr::null_mut;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualLock,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+    pub(super) fn page_size() -> usize {
+        // SAFETY: GetSystemInfo fills the struct and cannot fail.
+        let mut info: SYSTEM_INFO = unsafe { core::mem::zeroed() };
+        unsafe { GetSystemInfo(&mut info) };
+        info.dwPageSize as usize
+    }
+
+    pub(super) fn map(len: usize, kind: BackingKind, guard: bool) -> io::Result<Mapping> {
+        if kind == BackingKind::MemfdSecret {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let g = if guard { page_size() } else { 0 };
+        let area_len = len + 2 * g;
+        // Reserve the whole area as no-access, then commit the middle.
+        // SAFETY: fresh reservation at a system-chosen address.
+        let area = unsafe { VirtualAlloc(null_mut(), area_len, MEM_RESERVE, PAGE_NOACCESS) };
+        if area.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let area = area.cast::<u8>();
+        // SAFETY: inside the reservation.
+        let data = unsafe { area.add(g) };
+        let r = unsafe {
+            if VirtualAlloc(data.cast(), len, MEM_COMMIT, PAGE_READWRITE).is_null() {
+                Err(io::Error::last_os_error())
+            } else if kind == BackingKind::Mlocked && VirtualLock(data.cast(), len) == 0 {
+                // Limited by the process's minimum working set size.
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            // SAFETY: our reservation; releasing it also decommits and unlocks.
+            unsafe { VirtualFree(area.cast(), 0, MEM_RELEASE) };
+            return Err(e);
+        }
+        Ok(Mapping {
+            // SAFETY: VirtualAlloc returned non-null.
+            base: unsafe { NonNull::new_unchecked(data) },
+            len,
+            kind,
+            area: unsafe { NonNull::new_unchecked(area) },
+            area_len,
+        })
+    }
+
+    pub(super) unsafe fn unmap(m: &Mapping) {
+        unsafe { VirtualFree(m.area.as_ptr().cast(), 0, MEM_RELEASE) };
+    }
+
+    #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
+    pub(super) fn tombstone(_: &Mapping) -> bool {
+        true
+    }
+}
+
+/// Miri and other targets: heap memory reported as `Plain`.
+#[cfg(any(
+    miri,
+    not(any(
+        any(
+            target_os = "linux",
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ),
+        windows
+    ))
+))]
 mod imp {
     use super::*;
     use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -326,6 +457,7 @@ mod imp {
         }
     }
 
+    #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
     pub(super) fn tombstone(_: &Mapping) -> bool {
         true
     }

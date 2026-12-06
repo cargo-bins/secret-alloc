@@ -40,6 +40,7 @@ impl Registry {
             .binary_search_by_key(&addr, |m| m.base.addr().get())
     }
 
+    #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
     pub(crate) fn reset_after_fork(&mut self) {
         for m in &self.live {
             m.tombstone();
@@ -212,6 +213,7 @@ macro_rules! sys_allocator {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
         pub struct $name;
 
+        $(#[$m])*
         impl $name {
             const KINDS: &[BackingKind] = $kinds;
         }
@@ -219,6 +221,7 @@ macro_rules! sys_allocator {
         // SAFETY: every mapping stays valid until it is deallocated, and all
         // operations go through the shared registry, so copies of the handle
         // are interchangeable.
+        $(#[$m])*
         unsafe impl Allocator for $name {
             fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
                 allocate(Self::KINDS, layout)
@@ -260,9 +263,16 @@ sys_allocator! {
     MemfdSecret, &[BackingKind::MemfdSecret]
 }
 sys_allocator! {
-    /// Anonymous pages locked with `mlock` and excluded from core dumps.
-    #[cfg(target_os = "linux")]
+    /// Anonymous pages locked with `mlock`, kept out of fork children and,
+    /// where the OS allows, out of core dumps.
+    #[cfg(unix)]
     Mlock, &[BackingKind::Mlocked]
+}
+sys_allocator! {
+    /// Pages locked into the working set with `VirtualLock` (limited by the
+    /// process's minimum working set size).
+    #[cfg(windows)]
+    VirtualLock, &[BackingKind::Mlocked]
 }
 sys_allocator! {
     /// Ordinary pages: zeroed on free and excluded from core dumps where the
@@ -271,7 +281,7 @@ sys_allocator! {
 }
 sys_allocator! {
     /// The strongest mechanism that works, for each allocation: `memfd_secret`,
-    /// then `mlock`. Never plain pages; use [`BestOrPlain`] to allow them.
+    /// then `mlock` / `VirtualLock`. Never plain pages; use [`BestOrPlain`] to allow them.
     Best, &[BackingKind::MemfdSecret, BackingKind::Mlocked]
 }
 sys_allocator! {

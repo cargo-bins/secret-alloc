@@ -29,6 +29,29 @@ jobs:
           bin=$(cargo test --no-run --message-format=json | jq -r 'select(.profile.test and .executable != null) | .executable')
           sudo "$bin"
 
+  other-os:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal -c clippy && rustup default 1.100
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  freebsd-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal -c clippy -t x86_64-unknown-freebsd && rustup default 1.100
+      - run: cargo clippy --target x86_64-unknown-freebsd --all-targets -- -D warnings
+
   miri:
     runs-on: ubuntu-latest
     steps:

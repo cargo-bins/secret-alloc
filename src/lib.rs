@@ -14,10 +14,17 @@
 //! [`PoolConfig::min_backing`] sets the weakest backing a pool may use.
 //!
 //! Underneath, [`sys`] exposes the OS mechanisms themselves as page-granular
-//! allocators, one type each ([`sys::MemfdSecret`], [`sys::Mlock`],
-//! [`sys::Plain`]), plus [`sys::Best`] which picks the strongest that works.
-//! Linux only for now; elsewhere (and under Miri) a heap mock that reports
-//! [`BackingKind::Plain`] is used.
+//! allocators, one type each, plus [`sys::Best`] which picks the strongest
+//! that works:
+//!
+//! | platform | mechanisms |
+//! |---|---|
+//! | Linux | `sys::MemfdSecret`, `sys::Mlock`, [`sys::Plain`] |
+//! | macOS, FreeBSD, DragonFly, NetBSD, OpenBSD | `sys::Mlock`, [`sys::Plain`] |
+//! | Windows | `sys::VirtualLock`, [`sys::Plain`] |
+//!
+//! Elsewhere (and under Miri) a heap mock that reports [`BackingKind::Plain`]
+//! is used.
 //!
 //! Do not register it as `#[global_allocator]`: `RLIMIT_MEMLOCK` is far too
 //! small for a whole process.

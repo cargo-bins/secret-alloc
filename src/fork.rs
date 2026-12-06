@@ -15,7 +15,7 @@ pub(crate) fn creating() -> MutexGuard<'static, ()> {
     CREATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(unix, not(miri)))]
 mod imp {
     use super::CREATE;
     use crate::POOLS;
@@ -81,7 +81,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(not(all(unix, not(miri))))]
 mod imp {
     pub(crate) fn register() {}
     pub(crate) fn registered() -> bool {
