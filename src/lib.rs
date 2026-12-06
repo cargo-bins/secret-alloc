@@ -12,6 +12,10 @@
 //! | [`Plain`] | ordinary pages (zero on free only) | — |
 //!
 //! [`PoolConfig::min_backing`] sets the weakest backing a pool may use.
+//!
+//! Underneath, [`sys`] exposes the OS mechanisms themselves as page-granular
+//! allocators, one type each ([`sys::MemfdSecret`], [`sys::Mlock`],
+//! [`sys::Plain`]), plus [`sys::Best`] which picks the strongest that works.
 //! Linux only for now; elsewhere (and under Miri) a heap mock that reports
 //! [`BackingKind::Plain`] is used.
 //!
@@ -31,6 +35,7 @@ use std::sync::OnceLock;
 mod backing;
 mod fork;
 mod pool;
+pub mod sys;
 #[cfg(test)]
 mod tests;
 

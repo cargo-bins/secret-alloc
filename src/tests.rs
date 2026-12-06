@@ -294,6 +294,44 @@ fn try_helpers_do_not_abort() {
 
 // ---------- real backings (Linux only) ----------
 
+#[test]
+fn sys_plain_wipes_on_shrink_and_grows() {
+    use crate::sys;
+    let a = sys::Plain;
+    let l = Layout::from_size_align(100, 8).unwrap();
+    let p = a.allocate(l).unwrap();
+    let page = p.len();
+    assert!(page >= 100);
+    let base = p.cast::<u8>();
+    unsafe {
+        assert!(p.as_ref().iter().all(|b| *b == 0));
+        // The whole returned slice is ours to use, excess included.
+        base.as_ptr().write_bytes(PATTERN, page);
+        let small = Layout::from_size_align(10, 8).unwrap();
+        let q = a.shrink(base, l, small).unwrap();
+        assert_eq!(q.cast::<u8>(), base, "shrinks in place");
+        assert!(q.as_ref()[10..].iter().all(|b| *b == 0), "tail wiped");
+        // Dirty the excess again; grow_zeroed in place must still give zeros.
+        base.as_ptr().write_bytes(PATTERN, page);
+        let r = a.grow_zeroed(base, small, l).unwrap();
+        assert_eq!(r.cast::<u8>(), base, "grows in place within the page");
+        assert!(r.as_ref()[..10].iter().all(|b| *b == PATTERN));
+        assert!(r.as_ref()[10..100].iter().all(|b| *b == 0));
+        // Past the mapping: moves, keeps the data.
+        let big = Layout::from_size_align(page + 1, 8).unwrap();
+        let m = a.grow(base, l, big).unwrap();
+        assert_ne!(m.cast::<u8>(), base);
+        assert!(m.as_ref()[..10].iter().all(|b| *b == PATTERN));
+        a.deallocate(m.cast(), big);
+    }
+    let mut v: Vec<u8, sys::Plain> = Vec::new_in(sys::Plain);
+    v.extend_from_slice(b"test pattern, not a secret");
+    v.resize(3 * page, PATTERN);
+    v.truncate(4);
+    v.shrink_to_fit();
+    assert_eq!(&v[..], b"test");
+}
+
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux {
     use super::*;
@@ -539,6 +577,53 @@ mod linux {
         });
         assert_eq!(exit_code(st), 0);
         assert_eq!(&v[..], b"not a real secret, test pattern");
+    }
+
+    #[test]
+    fn sys_best_prefers_memfd_secret() {
+        use crate::sys;
+        let l = Layout::from_size_align(64, 8).unwrap();
+        let p = sys::Best.allocate(l).unwrap().cast::<u8>();
+        let want = if memfd_secret_available() {
+            BackingKind::MemfdSecret
+        } else {
+            BackingKind::Mlocked
+        };
+        assert_eq!(sys::backing_of(p), Some(want));
+        // Guard pages on both sides.
+        let pg = crate::backing::page_size();
+        assert_eq!(maps_perms(p.addr().get() - 1).as_deref(), Some("---p"));
+        assert_eq!(maps_perms(p.addr().get() + pg).as_deref(), Some("---p"));
+        unsafe { sys::Best.deallocate(p, l) };
+        assert_eq!(sys::backing_of(p), None);
+    }
+
+    /// A sys allocation from before fork is fenced in the child, and freeing it
+    /// there is a no-op.
+    #[test]
+    fn sys_allocations_are_fenced_after_fork() {
+        use crate::sys;
+        let l = Layout::from_size_align(64, 8).unwrap();
+        let p = sys::Plain.allocate(l).unwrap().cast::<u8>();
+        unsafe { p.as_ptr().write_bytes(PATTERN, 64) };
+        let addr = p.addr().get();
+        let st = in_child(|| {
+            if sys::backing_of(p).is_some() {
+                return 30;
+            }
+            unsafe { sys::Plain.deallocate(p, l) };
+            if maps_perms(addr).as_deref() != Some("---p") {
+                return 31;
+            }
+            0
+        });
+        assert_eq!(exit_code(st), 0);
+        assert!(
+            unsafe { core::slice::from_raw_parts(p.as_ptr(), 64) }
+                .iter()
+                .all(|b| *b == PATTERN)
+        );
+        unsafe { sys::Plain.deallocate(p, l) };
     }
 
     fn maps_perms(addr: usize) -> Option<String> {

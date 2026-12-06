@@ -1,7 +1,7 @@
 //! fork(2) handling.
 //!
 //! Regions are `MADV_DONTFORK`, so a child does not get them. The handlers
-//! hold every pool lock across fork (so the child never inherits one locked)
+//! hold every pool lock and the [`sys`](crate::sys) registry across fork (so the child never inherits one locked)
 //! and reset the child's pools, fencing the old addresses off with `PROT_NONE`.
 //! Pool creation holds [`CREATE`], which `prepare` takes first, so a pool cannot
 //! appear (and map regions) between `prepare` and the fork.
@@ -20,6 +20,7 @@ mod imp {
     use super::CREATE;
     use crate::POOLS;
     use crate::pool::Inner;
+    use crate::sys::{Registry, registry};
     use core::cell::UnsafeCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{MutexGuard, Once, PoisonError};
@@ -27,6 +28,7 @@ mod imp {
     type Guards = (
         MutexGuard<'static, ()>,
         [Option<MutexGuard<'static, Inner>>; 4],
+        MutexGuard<'static, Registry>,
     );
 
     /// Written only while `CREATE` is held (by `prepare`, until `parent`/`child`),
@@ -42,8 +44,10 @@ mod imp {
         let create = CREATE.lock().unwrap_or_else(PoisonError::into_inner);
         // Always in POOLS order, so this cannot deadlock with another prepare.
         let pools = core::array::from_fn(|i| POOLS[i].get().map(|p| p.lock()));
+        // Last: nothing takes a pool lock while holding the registry.
+        let sys = registry();
         // SAFETY: CREATE is held.
-        unsafe { *HELD.0.get() = Some((create, pools)) };
+        unsafe { *HELD.0.get() = Some((create, pools, sys)) };
     }
     extern "C" fn parent() {
         // SAFETY: CREATE is still held by this thread (inside HELD).
@@ -51,11 +55,13 @@ mod imp {
     }
     extern "C" fn child() {
         // SAFETY: as in parent.
-        if let Some((create, mut pools)) = unsafe { (*HELD.0.get()).take() } {
+        if let Some((create, mut pools, mut sys)) = unsafe { (*HELD.0.get()).take() } {
             pools
                 .iter_mut()
                 .flatten()
                 .for_each(|g| g.reset_after_fork());
+            sys.reset_after_fork();
+            drop(sys);
             drop(pools);
             drop(create);
         }
