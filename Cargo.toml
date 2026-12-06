@@ -1,0 +1,16 @@
+[package]
+name = "secret-alloc"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+repository = "https://github.com/cargo-bins/secret-alloc"
+license = "MIT OR Apache-2.0"
+description = "Prototype: process-wide secret memory pool behind a ZST Allocator"
+
+[dependencies]
+libc = "0.2.180"
+zeroize = "1.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
