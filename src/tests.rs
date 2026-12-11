@@ -1048,45 +1048,71 @@ mod linux {
         unsafe { heap.deallocate(p.cast(), l) };
     }
 
-    /// Stress test for the window between creating or mapping a region's
-    /// file and the fork handlers seeing it: one thread keeps creating heaps
-    /// while this one forks, and no child may hold a `memfd_secret` file or
-    /// mapping. Mainly covers the file window: the mapping window is hit
-    /// about once in 30000 forks. About 5 s in release; run with `--ignored`.
+    /// Stress test for the windows between the `sys` allocators creating or
+    /// mapping memory and the fork handlers seeing it. One thread keeps
+    /// creating `memfd_secret` heaps and another keeps allocating `mlock`ed
+    /// blocks while this one forks: no child may hold a `memfd_secret` file
+    /// or mapping, or a writable copy of an `mlock`ed block. The memfd mapping
+    /// window is hit about once in 30000 forks. About 8 s in release; run with
+    /// `--ignored`.
     #[test]
     #[ignore]
     fn fork_never_races_memfd_creation_or_mapping() {
         use std::sync::atomic::AtomicBool;
-        if !memfd_secret_available() {
-            return;
-        }
+        /// Not a size any other mapping in the test process has.
+        const MLOCK_BYTES: usize = 272 * 1024;
         static STOP: AtomicBool = AtomicBool::new(false);
-        let t = std::thread::spawn(|| {
-            let l = Layout::from_size_align(64, 8).unwrap();
+        let memfd = memfd_secret_available().then(|| {
+            std::thread::spawn(|| {
+                let l = Layout::from_size_align(64, 8).unwrap();
+                while !STOP.load(Ordering::Relaxed) {
+                    let heap = SizeClass::with_config(
+                        sys::MemfdSecret,
+                        SizeClassConfig {
+                            region_bytes: Some(1 << 16),
+                            ..Default::default()
+                        },
+                    );
+                    if let Ok(p) = heap.allocate(l) {
+                        unsafe { heap.deallocate(p.cast(), l) };
+                    }
+                }
+            })
+        });
+        let mlock = std::thread::spawn(|| {
+            let l = Layout::from_size_align(MLOCK_BYTES, 8).unwrap();
             while !STOP.load(Ordering::Relaxed) {
-                let heap = SizeClass::with_config(
-                    sys::MemfdSecret,
-                    SizeClassConfig {
-                        region_bytes: Some(1 << 16),
-                        ..Default::default()
-                    },
-                );
-                if let Ok(p) = heap.allocate(l) {
-                    unsafe { heap.deallocate(p.cast(), l) };
+                if let Ok(p) = sys::Mlock.allocate(l) {
+                    unsafe { sys::Mlock.deallocate(p.cast(), l) };
                 }
             }
         });
-        let mut leaked = 0;
+        let (mut leaked, mut copied) = (0, 0);
         for _ in 0..10_000 {
             let st = in_child(|| {
                 let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-                (secret_fds() + maps.matches("secretmem").count()) as i32
+                let secret = secret_fds() + maps.matches("secretmem").count();
+                let copy = maps.lines().any(|l| {
+                    let mut it = l.split_whitespace();
+                    let (range, perms) = (it.next().unwrap(), it.next().unwrap());
+                    let (a, b) = range.split_once('-').unwrap();
+                    let len = usize::from_str_radix(b, 16).unwrap()
+                        - usize::from_str_radix(a, 16).unwrap();
+                    perms.starts_with("rw") && len == MLOCK_BYTES
+                });
+                (secret.min(1) + 2 * copy as usize) as i32
             });
-            leaked += (exit_code(st) != 0) as usize;
+            let c = exit_code(st);
+            leaked += (c & 1 != 0) as usize;
+            copied += (c & 2 != 0) as usize;
         }
         STOP.store(true, Ordering::Relaxed);
-        t.join().unwrap();
+        if let Some(t) = memfd {
+            t.join().unwrap();
+        }
+        mlock.join().unwrap();
         assert_eq!(leaked, 0, "children with a secretmem file or mapping");
+        assert_eq!(copied, 0, "children with a copy of an mlocked block");
     }
 
     /// A `memfd_secret` region grows in place: each extension maps the next

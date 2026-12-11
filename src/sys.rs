@@ -113,7 +113,8 @@ impl Registry {
 static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Map outside the registry lock: no pointer into the mapping exists before
-/// it is recorded, so a fork in between has nothing to fence.
+/// it is recorded, and its pages are `MADV_DONTFORK` before they are
+/// writable, so a fork in between has nothing to fence.
 fn map(
     len: usize,
     reserve: usize,
@@ -237,8 +238,11 @@ fn grow_in_place(ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<usize, Al
 ///   `len >= new.size()` bytes long at the same address, the bytes past the
 ///   length last returned for this block are zero, and its layout for
 ///   `deallocate` is `len` bytes with `new.align()`.
-/// - `inherited_by_fork_children` returning `false` means a fork child has
-///   no access to this allocator's blocks (and must not free them).
+/// - `inherited_by_fork_children` returning `true` means a fork child can
+///   still use and free this allocator's blocks (a wrapper over a `sys`
+///   allocator must return `false`).
+/// - `wipes_on_deallocate` returning `true` means `deallocate` zeroes the
+///   whole block.
 pub unsafe trait Source: Allocator {
     /// A zeroed block of at least `layout.size()` bytes that can later grow in
     /// place up to about `reserve` bytes.

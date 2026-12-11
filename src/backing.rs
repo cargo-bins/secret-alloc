@@ -261,8 +261,32 @@ mod imp {
         };
         // SAFETY: data..data+add is our PROT_NONE placeholder.
         unsafe {
-            make_rw(data, add, lock)?;
-            no_dump_no_fork(data, add).inspect_err(|_| make_none(data, add))
+            // DONTFORK before the pages are writable: sys maps outside the
+            // registry lock, so a fork can happen anywhere in here, and a child
+            // must never get these pages (mlock faults them all in).
+            no_dump_no_fork(data, add)?;
+            make_rw(data, add, lock).inspect_err(|_| allow_fork(data, add))
+        }
+    }
+
+    /// Undo [`no_dump_no_fork`] on a placeholder that stays unused, so that it
+    /// is inherited like the rest of the reservation.
+    unsafe fn allow_fork(data: *mut u8, len: usize) {
+        cfg_select! {
+            target_os = "linux" => unsafe {
+                libc::madvise(data.cast(), len, libc::MADV_DODUMP);
+                libc::madvise(data.cast(), len, libc::MADV_DOFORK);
+            }
+            target_vendor = "apple" => unsafe {
+                libc::minherit(data.cast(), len, libc::VM_INHERIT_COPY);
+            }
+            any(target_os = "freebsd", target_os = "dragonfly") => unsafe {
+                libc::madvise(data.cast(), len, libc::MADV_CORE);
+                libc::minherit(data.cast(), len, libc::INHERIT_COPY);
+            }
+            _ => unsafe {
+                libc::minherit(data.cast(), len, libc::MAP_INHERIT_COPY);
+            }
         }
     }
 
