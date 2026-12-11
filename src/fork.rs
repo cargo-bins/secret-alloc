@@ -38,7 +38,8 @@ mod imp {
     use crate::heap::Inner;
     use crate::strategy::SizeClass;
     use crate::sys::{Registry, registry};
-    use core::cell::UnsafeCell;
+    use core::cell::Cell;
+    use core::mem::ManuallyDrop;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{MutexGuard, Once, PoisonError};
 
@@ -54,13 +55,20 @@ mod imp {
         MemFds,
     );
 
-    /// Written only while `CREATE` is held (by `prepare`, until `parent`/`child`),
-    /// so one forking thread owns it at a time. A plain static: no allocation,
-    /// no TLS destructor registration inside the handlers.
-    struct Held(UnsafeCell<Option<Guards>>);
-    // SAFETY: see above.
-    unsafe impl Sync for Held {}
-    static HELD: Held = Held(UnsafeCell::new(None));
+    thread_local! {
+        /// The locks `prepare` took, until `parent` or `child` (which run on the
+        /// same thread, or its copy in the child) release them. `ManuallyDrop`
+        /// so the slot has no destructor: nothing is registered or allocated in
+        /// the handlers, and it is never "already destroyed" (it only holds
+        /// guards between `prepare` and `parent`/`child`).
+        static HELD: Cell<ManuallyDrop<Option<Guards>>> =
+            const { Cell::new(ManuallyDrop::new(None)) };
+    }
+
+    fn take_held() -> Option<Guards> {
+        ManuallyDrop::into_inner(HELD.replace(ManuallyDrop::new(None)))
+    }
+
     static REGISTERED: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn prepare() {
@@ -74,17 +82,14 @@ mod imp {
         let fds = crate::backing::memfds();
         #[cfg(not(target_os = "linux"))]
         let fds = ();
-        // SAFETY: CREATE is held.
-        unsafe { *HELD.0.get() = Some((create, pools, sys, fds)) };
+        HELD.set(ManuallyDrop::new(Some((create, pools, sys, fds))));
     }
     extern "C" fn parent() {
-        // SAFETY: CREATE is still held by this thread (inside HELD).
-        drop(unsafe { (*HELD.0.get()).take() });
+        drop(take_held());
     }
     extern "C" fn child() {
-        // SAFETY: as in parent.
         super::GENERATION.fetch_add(1, Ordering::AcqRel);
-        if let Some((create, mut pools, mut sys, fds)) = unsafe { (*HELD.0.get()).take() } {
+        if let Some((create, mut pools, mut sys, fds)) = take_held() {
             // Every region's memfd_secret file, including those of heaps that
             // reset lazily: the child must not keep the parent's secrets open.
             #[cfg(target_os = "linux")]
