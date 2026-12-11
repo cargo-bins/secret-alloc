@@ -61,38 +61,20 @@ impl Registry {
         self.dead.append(&mut self.live);
     }
 
-    fn map(
-        &mut self,
-        len: usize,
-        reserve: usize,
-        kind: BackingKind,
-        guard: bool,
-    ) -> Result<NonNull<u8>, AllocError> {
-        crate::fork::register();
-        if !crate::fork::registered() {
-            return Err(AllocError);
-        }
-        self.live.try_reserve(1).map_err(|_| AllocError)?;
-        let dead_needed = self.live.len() + 1;
-        self.dead.try_reserve(dead_needed).map_err(|_| AllocError)?;
-        // Under the lock, so a fork cannot happen between mapping and recording.
-        let m = Mapping::new(len, reserve.max(len), kind, guard).map_err(|e| {
-            if kind == BackingKind::MemfdSecret
-                && (e.kind() == std::io::ErrorKind::Unsupported
-                    || e.raw_os_error() == Some(libc::EPERM))
-            {
-                MEMFD_UNSUPPORTED.store(true, Ordering::Relaxed);
-            }
-            AllocError
-        })?;
+    /// Record a new mapping; on failure it is unmapped again.
+    fn insert(&mut self, m: Mapping) -> Result<NonNull<u8>, AllocError> {
         let base = m.base;
         let addr = base.addr().get();
-        if self
-            .dead
-            .iter()
-            .any(|d| m.overlaps(d.base.addr().get(), d.len))
+        let dead_needed = self.live.len() + 1;
+        if self.live.try_reserve(1).is_err()
+            || self.dead.try_reserve(dead_needed).is_err()
+            || self
+                .dead
+                .iter()
+                .any(|d| m.overlaps(d.base.addr().get(), d.len))
         {
-            // A failed tombstone let the kernel reuse an inherited address.
+            // Out of memory, or a failed tombstone let the kernel reuse an
+            // inherited address.
             // SAFETY: just mapped, nothing uses it.
             unsafe { m.unmap() };
             return Err(AllocError);
@@ -102,15 +84,8 @@ impl Registry {
         Ok(base)
     }
 
-    /// Zero and unmap the live mapping at `addr`. Unknown addresses (inherited
-    /// from before a fork, or not ours) are ignored: dealloc must not panic.
-    fn unmap(&mut self, addr: usize) {
-        if let Ok(i) = self.find(addr) {
-            let m = self.live.remove(i);
-            wipe(m.base.as_ptr(), m.len);
-            // SAFETY: the caller gave the allocation back; nothing uses it.
-            unsafe { m.unmap() };
-        }
+    fn remove(&mut self, addr: usize) -> Option<Mapping> {
+        self.find(addr).ok().map(|i| self.live.remove(i))
     }
 
     fn len_of(&self, addr: usize) -> Option<usize> {
@@ -119,6 +94,11 @@ impl Registry {
 
     /// Make the mapping at `addr` at least `want` bytes long in place, by
     /// committing more of its reservation. Returns the new length.
+    ///
+    /// This commits (and for `memfd_secret`, prefaults) under the registry
+    /// lock, so a large in-place grow holds up every other sys allocation,
+    /// free and fork meanwhile. Moving it out would need care with `len`
+    /// against a concurrent fork's tombstone.
     fn extend(&mut self, addr: usize, want: usize) -> Option<usize> {
         let i = self.find(addr).ok()?;
         let m = &mut self.live[i];
@@ -131,6 +111,30 @@ impl Registry {
 }
 
 static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Map outside the registry lock: no pointer into the mapping exists before
+/// it is recorded, so a fork in between has nothing to fence.
+fn map(
+    len: usize,
+    reserve: usize,
+    kind: BackingKind,
+    guard: bool,
+) -> Result<NonNull<u8>, AllocError> {
+    crate::fork::register();
+    if !crate::fork::registered() {
+        return Err(AllocError);
+    }
+    let m = Mapping::new(len, reserve.max(len), kind, guard).map_err(|e| {
+        if kind == BackingKind::MemfdSecret
+            && (e.kind() == std::io::ErrorKind::Unsupported
+                || e.raw_os_error() == Some(libc::EPERM))
+        {
+            MEMFD_UNSUPPORTED.store(true, Ordering::Relaxed);
+        }
+        AllocError
+    })?;
+    registry().insert(m)
+}
 
 /// Address space reserved for an allocation of `len` bytes, so that it can
 /// grow in place: four times the size (at least 1 MiB) on 64-bit targets,
@@ -184,12 +188,11 @@ fn allocate_with(
         Some(r) => r.checked_next_multiple_of(page).ok_or(AllocError)?,
         None => reserve_for(len),
     };
-    let mut reg = registry();
     for &kind in kinds {
         if kind == BackingKind::MemfdSecret && MEMFD_UNSUPPORTED.load(Ordering::Relaxed) {
             continue;
         }
-        if let Ok(p) = reg.map(len, reserve, kind, guard) {
+        if let Ok(p) = map(len, reserve, kind, guard) {
             // Fresh mappings are zero.
             return Ok(NonNull::slice_from_raw_parts(p, len));
         }
@@ -201,7 +204,14 @@ fn allocate_with(
 /// As [`Allocator::deallocate`].
 unsafe fn deallocate(ptr: NonNull<u8>, layout: Layout) {
     if layout.size() != 0 {
-        registry().unmap(ptr.addr().get());
+        // Unknown addresses (inherited from before a fork, or not ours) are
+        // ignored: dealloc must not panic. Wipe and unmap outside the lock.
+        let m = registry().remove(ptr.addr().get());
+        if let Some(m) = m {
+            wipe(m.base.as_ptr(), m.len);
+            // SAFETY: the caller gave the allocation back; nothing uses it.
+            unsafe { m.unmap() };
+        }
     }
 }
 
@@ -224,8 +234,11 @@ fn grow_in_place(ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<usize, Al
 /// # Safety
 /// - `allocate_growable` returns zeroed memory, like `allocate_zeroed`.
 /// - `grow_in_place` returning `Ok(len)` means the block at `ptr` is now
-///   `len >= new.size()` bytes long at the same address, the new bytes are
-///   zero, and its layout for `deallocate` is `len` bytes with `new.align()`.
+///   `len >= new.size()` bytes long at the same address, the bytes past the
+///   length last returned for this block are zero, and its layout for
+///   `deallocate` is `len` bytes with `new.align()`.
+/// - `inherited_by_fork_children` returning `false` means a fork child has
+///   no access to this allocator's blocks (and must not free them).
 pub unsafe trait Source: Allocator {
     /// A zeroed block of at least `layout.size()` bytes that can later grow in
     /// place up to about `reserve` bytes.
@@ -258,6 +271,19 @@ pub unsafe trait Source: Allocator {
         &[]
     }
 
+    /// Whether a fork child can still use this allocator's blocks, as with
+    /// ordinary heap memory. If not, a heap over it forgets its memory in a
+    /// fork child; if so, it keeps using it there.
+    fn inherited_by_fork_children(&self) -> bool {
+        true
+    }
+
+    /// Whether `deallocate` zeroes the block itself, so a heap over it need
+    /// not wipe it first.
+    fn wipes_on_deallocate(&self) -> bool {
+        false
+    }
+
     /// How the live block at `ptr` is backed, if known.
     fn backing_of(&self, ptr: NonNull<u8>) -> Option<BackingKind> {
         let _ = ptr;
@@ -287,6 +313,12 @@ unsafe impl<A: Source + ?Sized> Source for &A {
     }
     fn backing_of(&self, ptr: NonNull<u8>) -> Option<BackingKind> {
         (**self).backing_of(ptr)
+    }
+    fn inherited_by_fork_children(&self) -> bool {
+        (**self).inherited_by_fork_children()
+    }
+    fn wipes_on_deallocate(&self) -> bool {
+        (**self).wipes_on_deallocate()
     }
 }
 
@@ -428,6 +460,12 @@ macro_rules! sys_allocator {
             fn backing_of(&self, ptr: NonNull<u8>) -> Option<BackingKind> {
                 backing_of(ptr)
             }
+            fn inherited_by_fork_children(&self) -> bool {
+                false
+            }
+            fn wipes_on_deallocate(&self) -> bool {
+                true
+            }
         }
     };
 }
@@ -488,6 +526,12 @@ unsafe impl Source for Kinds {
     }
     fn backing_of(&self, ptr: NonNull<u8>) -> Option<BackingKind> {
         backing_of(ptr)
+    }
+    fn inherited_by_fork_children(&self) -> bool {
+        false
+    }
+    fn wipes_on_deallocate(&self) -> bool {
+        true
     }
 }
 

@@ -4,8 +4,8 @@
 //! hold every pool lock, the [`sys`](crate::sys) registry and (on Linux) the
 //! list of open `memfd_secret` files across fork, so the child never inherits
 //! one locked. The child closes every listed file, including those of heaps
-//! that reset lazily, and resets its pools, fencing the old addresses off with
-//! `PROT_NONE`.
+//! that reset lazily, and resets its pools; the `sys` registry fences the old
+//! addresses off with `PROT_NONE`.
 //! Pool creation holds [`CREATE`], which `prepare` takes first, so a pool cannot
 //! appear (and map regions) between `prepare` and the fork.
 //!

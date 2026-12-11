@@ -19,7 +19,10 @@
 //!    its newest chunk in place, so memory stays contiguous; it zeroes every
 //!    block it gets back and keeps in-place grow/shrink. Any other allocator
 //!    that takes its memory from a `sys` allocator works too (e.g. `talc` with
-//!    its `AllocatorSource`), wrapped in [`ZeroOnDealloc`].
+//!    its `AllocatorSource`), wrapped in [`ZeroOnDealloc`]. Such an allocator
+//!    knows nothing about `fork`: if it keeps metadata inside its memory (as
+//!    talc does), its first use in a fork child faults, because that memory is
+//!    fenced off there.
 //! 3. **Wrappers for other memory:** [`SliceAlloc`] lays blocks out like
 //!    `SizeClass` in a buffer you provide; [`ZeroOnDealloc`] adds
 //!    zero-on-free to any allocator (giving up in-place grow/shrink).
@@ -89,14 +92,12 @@ impl Pool {
             kinds,
             guard: !cfg.no_guard_pages,
         };
-        SizeClass::with_config(src, cfg)
+        SizeClass::with_config(src, cfg.size_class)
     }
 }
 
-/// Settings for a process-wide pool ([`Backend::init`]) or a [`SizeClass`]
-/// ([`SizeClass::with_config`]). `min_backing`, `reserve_bytes` and
-/// `no_guard_pages` choose the pool's memory, so only the pools read them; a
-/// `SizeClass` gets that from its source and has [`SizeClass::reserve`].
+/// Settings for a process-wide pool ([`Backend::init`]): which memory it
+/// uses, plus the settings of its [`SizeClass`] heap.
 #[derive(Clone, Debug, Default)]
 pub struct PoolConfig {
     /// Weakest backing the pool may use; allocations fail rather than go
@@ -106,6 +107,18 @@ pub struct PoolConfig {
     pub reserve_bytes: usize,
     /// Disable the `PROT_NONE` page before and after every chunk.
     pub no_guard_pages: bool,
+    /// The pool's heap.
+    pub size_class: SizeClassConfig,
+    #[cfg(test)]
+    pub(crate) simulate_no_memfd_secret: bool,
+    #[cfg(test)]
+    pub(crate) simulate_no_mlock: bool,
+}
+
+/// Settings for a [`SizeClass`] ([`SizeClass::with_config`]), also used by the
+/// process-wide pools ([`PoolConfig::size_class`]).
+#[derive(Clone, Debug, Default)]
+pub struct SizeClassConfig {
     /// How much to take at a time when the heap needs memory (default 64 KiB).
     pub chunk_bytes: Option<usize>,
     /// Address space to keep for each chunk to grow into in place (default
@@ -120,10 +133,6 @@ pub struct PoolConfig {
     /// first choice (so at most twice for [`Auto`]; again in a fork child).
     /// A panic in it aborts the process.
     pub on_degrade: Option<fn(BackingKind)>,
-    #[cfg(test)]
-    pub(crate) simulate_no_memfd_secret: bool,
-    #[cfg(test)]
-    pub(crate) simulate_no_mlock: bool,
 }
 
 #[cfg(test)]

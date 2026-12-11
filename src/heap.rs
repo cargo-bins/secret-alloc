@@ -4,7 +4,7 @@
 use crate::backing::{BackingKind, default_region_bytes, page_size};
 use crate::pages::{Fail, Pages};
 use crate::sys::Source;
-use crate::{PoolConfig, PoolStats};
+use crate::{PoolStats, SizeClassConfig};
 use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::{self, NonNull};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -33,8 +33,10 @@ const DEFAULT_CHUNK: usize = 64 * 1024;
 /// After `fork`, memory from the [`sys`](crate::sys) allocators is gone in the
 /// child (and their files are closed). The process-wide pools behind
 /// [`SecretAlloc`](crate::SecretAlloc) are reset by the fork handlers. Any
-/// other `SizeClass` forgets its chunks on its next use (or drop) in the child;
-/// it must not be in use by another thread while forking, or the child
+/// other `SizeClass` over such a source forgets its chunks on its next use (or
+/// drop) in the child; over a source whose memory the child inherits
+/// ([`Source::inherited_by_fork_children`], e.g. `Global`), it keeps using
+/// them. It must not be in use by another thread while forking, or the child
 /// deadlocks on its lock.
 ///
 /// Other allocators can be used as strategies too: wrap one that takes its
@@ -51,7 +53,7 @@ struct Chunk {
 }
 
 pub(crate) struct Inner {
-    cfg: PoolConfig,
+    cfg: SizeClassConfig,
     /// Alignment of chunks.
     page: usize,
     chunks: Vec<Chunk>,
@@ -59,8 +61,11 @@ pub(crate) struct Inner {
     /// frees there are no-ops.
     dead: Vec<(usize, usize)>,
     /// The only chunk is a caller's buffer ([`SliceAlloc`](crate::SliceAlloc)):
-    /// never returned, never grown, inherited by fork children.
+    /// never returned, never grown.
     fixed: bool,
+    /// The source's memory is gone in a fork child
+    /// ([`Source::inherited_by_fork_children`]).
+    forget_on_fork: bool,
     weakest: Option<BackingKind>,
     /// Set when `weakest` got weaker; the callback runs after the lock is released.
     pending_degrade: Option<BackingKind>,
@@ -92,7 +97,7 @@ fn layout(len: usize, page: usize) -> Layout {
 }
 
 impl Inner {
-    fn new(cfg: PoolConfig) -> Self {
+    fn new(cfg: SizeClassConfig, forget_on_fork: bool) -> Self {
         let pages = Pages::with_page_size(cfg.page_bytes.unwrap_or_else(page_size));
         Inner {
             cfg,
@@ -100,6 +105,7 @@ impl Inner {
             chunks: Vec::new(),
             dead: Vec::new(),
             fixed: false,
+            forget_on_fork,
             weakest: None,
             pending_degrade: None,
             foreign_frees: 0,
@@ -119,8 +125,9 @@ impl Inner {
     /// process-wide pools, so it neither allocates nor frees.
     pub(crate) fn reset_after_fork(&mut self) {
         self.generation = crate::fork::generation();
-        if self.fixed {
-            // A caller's buffer is inherited like any other memory.
+        if !self.forget_on_fork {
+            // Ordinary memory (or a caller's buffer) is inherited: keep using
+            // it, and keep wiping it.
             return;
         }
         // Capacity was reserved in new_chunk.
@@ -404,10 +411,13 @@ impl<A: Source> Drop for SizeClass<A> {
         // In a fork child that has not used the heap yet, the chunks are the
         // parent's: gone, or fenced off. Forget them instead of returning them.
         inner.check_fork();
+        let wipes = !inner.fixed && self.source.wipes_on_deallocate();
         for c in inner.chunks.drain(..) {
-            // Free memory is zero already; this wipes whatever is still live.
-            // SAFETY: nothing borrows the heap any more.
-            unsafe { &mut *c.mem.as_ptr() }.zeroize();
+            if !wipes {
+                // Free memory is zero already; this wipes whatever is still live.
+                // SAFETY: nothing borrows the heap any more.
+                unsafe { &mut *c.mem.as_ptr() }.zeroize();
+            }
             if !inner.fixed {
                 // SAFETY: a live block of the source with this layout.
                 unsafe {
@@ -435,16 +445,16 @@ impl Default for SizeClass {
 impl<A: Source> SizeClass<A> {
     /// A heap taking its memory from `source`.
     pub fn new_in(source: A) -> Self {
-        Self::with_config(source, PoolConfig::default())
+        Self::with_config(source, SizeClassConfig::default())
     }
 
-    /// A heap taking its memory from `source`. Reads `chunk_bytes`,
-    /// `region_bytes`, `page_bytes` and `on_degrade` from `cfg`.
-    pub fn with_config(source: A, cfg: PoolConfig) -> Self {
+    /// A heap taking its memory from `source`, with settings.
+    pub fn with_config(source: A, cfg: SizeClassConfig) -> Self {
         crate::fork::register();
+        let forget_on_fork = !source.inherited_by_fork_children();
         SizeClass {
             source,
-            inner: Mutex::new(Inner::new(cfg)),
+            inner: Mutex::new(Inner::new(cfg, forget_on_fork)),
         }
     }
 
@@ -500,10 +510,13 @@ impl SizeClass<crate::slice::NoSource> {
     /// `buf` stays valid, zero-filled and unused by anyone else for the heap's
     /// whole lifetime.
     pub(crate) unsafe fn fixed(buf: NonNull<[u8]>, page: usize) -> Result<Self, AllocError> {
-        let mut inner = Inner::new(PoolConfig {
-            page_bytes: Some(page),
-            ..Default::default()
-        });
+        let mut inner = Inner::new(
+            SizeClassConfig {
+                page_bytes: Some(page),
+                ..Default::default()
+            },
+            false,
+        );
         inner.pages.add(buf).map_err(|_| AllocError)?;
         inner.fixed = true;
         inner.chunks.push(Chunk {

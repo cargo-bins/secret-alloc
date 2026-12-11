@@ -80,3 +80,10 @@ mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性
 ## 粗测（release，memfd_secret）
 
 32 B / 1 KiB：约 70 ns/次（Global 约 15 ns）；64 KiB：约 5 µs/次（Global 约 1.6 µs）。
+
+### 3bf7ebf 的 review 修改
+
+- `sys` 注册表锁只保护记录：mmap/munmap 和擦除都在锁外做，压力测试不再需要每轮 sleep。
+- `Source` 新增 `inherited_by_fork_children`（默认 true；`sys` 为 false）和 `wipes_on_deallocate`（`sys` 为 true）：`Global`/`System` 上的 `SizeClass` 在 fork 子进程里继续用原来的内存；`sys` 的块释放时已擦除，`SizeClass` 不再擦两遍。
+- `SizeClass::with_config` 改收 `SizeClassConfig`（`chunk_bytes`/`region_bytes`/`page_bytes`/`on_degrade`），`PoolConfig` 通过 `size_class` 字段内嵌它。
+- 文档写明：talc 这类把元数据放在内存里的分配器套在 `sys` 上时，fork 子进程第一次使用会出错（内存已被隔离）。

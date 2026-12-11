@@ -471,7 +471,7 @@ impl Pages {
     }
 
     pub(crate) fn forget_all(&mut self) {
-        // Moved or leaked, never freed: see the trait's safety section.
+        // Moved or leaked, never freed: this runs in the fork child handler.
         core::mem::forget(core::mem::take(&mut self.areas));
         core::mem::forget(core::mem::take(&mut self.spans));
         self.tail = None;

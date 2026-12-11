@@ -415,8 +415,11 @@ fn newest_region_grows_in_place_and_blocks_grow_with_it() {
     let pg = plain().lock().page_size();
     let pool = pool_new(
         PoolConfig {
-            chunk_bytes: Some(pg),
-            region_bytes: Some(256 * pg),
+            size_class: SizeClassConfig {
+                chunk_bytes: Some(pg),
+                region_bytes: Some(256 * pg),
+                ..Default::default()
+            },
             ..Default::default()
         },
         Plain::KINDS,
@@ -518,7 +521,7 @@ fn third_party_strategy_over_a_sys_allocator() {
 fn size_class_over_any_allocator() {
     let heap = SizeClass::with_config(
         std::alloc::Global,
-        PoolConfig {
+        SizeClassConfig {
             chunk_bytes: Some(4096),
             ..Default::default()
         },
@@ -576,7 +579,7 @@ fn strategy_pages_larger_than_os_pages() {
     let page = 16 * os;
     let heap = SizeClass::with_config(
         sys::Plain,
-        PoolConfig {
+        SizeClassConfig {
             chunk_bytes: Some(os),
             page_bytes: Some(page),
             ..Default::default()
@@ -600,7 +603,7 @@ fn strategy_pages_larger_than_os_pages() {
     // `reserve` maps enough to hold a whole page too.
     let heap = SizeClass::with_config(
         sys::Plain,
-        PoolConfig {
+        SizeClassConfig {
             page_bytes: Some(page),
             ..Default::default()
         },
@@ -697,10 +700,13 @@ mod linux {
         static CALLS: AtomicU32 = AtomicU32::new(0);
         let degrade = PoolConfig {
             min_backing: Some(BackingKind::Plain),
-            on_degrade: Some(|k| {
-                assert_eq!(k, BackingKind::Plain);
-                CALLS.fetch_add(1, Ordering::Relaxed);
-            }),
+            size_class: SizeClassConfig {
+                on_degrade: Some(|k| {
+                    assert_eq!(k, BackingKind::Plain);
+                    CALLS.fetch_add(1, Ordering::Relaxed);
+                }),
+                ..Default::default()
+            },
             ..none
         };
         assert_eq!(kinds(degrade), (true, Some(BackingKind::Plain)));
@@ -787,7 +793,10 @@ mod linux {
                 return 11;
             }
             let chunk = PoolConfig {
-                chunk_bytes: Some(16 * 1024),
+                size_class: SizeClassConfig {
+                    chunk_bytes: Some(16 * 1024),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let fill = |v: &mut Vec<u8, &Pool>| v.resize(v.capacity(), PATTERN);
@@ -989,6 +998,28 @@ mod linux {
         assert_eq!(exit_code(st), 0);
     }
 
+    /// A heap over ordinary memory keeps it in a fork child: blocks from
+    /// before the fork stay usable and are freed (and wiped) normally there.
+    #[test]
+    fn heap_over_global_keeps_its_memory_in_a_fork_child() {
+        let heap = SizeClass::new_in(std::alloc::Global);
+        let mut v: Vec<u8, _> = Vec::new_in(&heap);
+        v.extend_from_slice(b"test pattern, not a secret");
+        let before = heap.stats();
+        let st = in_child(|| {
+            if heap.stats() != before || v[..4] != *b"test" {
+                return 62;
+            }
+            v.resize(4096, PATTERN);
+            drop(v);
+            if !heap.lock().all_free_memory_zero() || heap.stats().regions == 0 {
+                return 63;
+            }
+            0
+        });
+        assert_eq!(exit_code(st), 0);
+    }
+
     /// Number of open `memfd_secret` files.
     fn secret_fds() -> usize {
         std::fs::read_dir("/proc/self/fd")
@@ -1035,7 +1066,7 @@ mod linux {
             while !STOP.load(Ordering::Relaxed) {
                 let heap = SizeClass::with_config(
                     sys::MemfdSecret,
-                    PoolConfig {
+                    SizeClassConfig {
                         region_bytes: Some(1 << 16),
                         ..Default::default()
                     },
@@ -1043,9 +1074,6 @@ mod linux {
                 if let Ok(p) = heap.allocate(l) {
                     unsafe { heap.deallocate(p.cast(), l) };
                 }
-                // The sys registry lock is not fair: give `fork` a chance
-                // to take it.
-                std::thread::sleep(std::time::Duration::from_micros(20));
             }
         });
         let mut leaked = 0;
@@ -1071,8 +1099,11 @@ mod linux {
         let pg = crate::backing::page_size();
         let pool = pool_new(
             PoolConfig {
-                chunk_bytes: Some(pg),
-                region_bytes: Some(256 * pg),
+                size_class: SizeClassConfig {
+                    chunk_bytes: Some(pg),
+                    region_bytes: Some(256 * pg),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             MemfdSecret::KINDS,
@@ -1134,7 +1165,10 @@ mod linux {
         for (kinds, min, guard, perms) in cases {
             let pool = pool_new(
                 PoolConfig {
-                    chunk_bytes: Some(pg),
+                    size_class: SizeClassConfig {
+                        chunk_bytes: Some(pg),
+                        ..Default::default()
+                    },
                     no_guard_pages: !guard,
                     ..Default::default()
                 },
