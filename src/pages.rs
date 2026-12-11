@@ -1,126 +1,21 @@
-//! Allocation strategies: how blocks are laid out inside the memory a
-//! [`Heap`](crate::Heap) gives them. The heap owns the memory, the lock, fork
-//! handling and all zeroing; a strategy only does bookkeeping.
+//! Page bookkeeping for [`SizeClass`](crate::SizeClass): where blocks go
+//! inside the memory the heap gives it. Metadata lives on the ordinary heap,
+//! so memory outside live blocks stays zero. It never touches block contents;
+//! the heap does all zeroing.
 
 use crate::PoolStats;
 use core::alloc::Layout;
 use core::ptr::NonNull;
 
-/// Why [`Strategy::allocate`] or [`Strategy::grow_in_place`] did not succeed.
+/// Why [`Pages::allocate`] or [`Pages::grow_in_place`] did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fail {
-    /// It would work with at least this many more bytes. For `allocate`, the
-    /// heap adds that much memory (or more), either right after the newest
-    /// memory or as a fresh area, and retries, so ask for enough to work in
-    /// fresh memory. For `grow_in_place`, the heap tries to add exactly that
-    /// much right after the newest memory and retries; the strategy should
-    /// only ask when the block ends there.
+pub(crate) enum Fail {
+    /// It would work with at least this many more bytes. For `allocate`, enough
+    /// to work in fresh memory; for `grow_in_place`, right after the newest
+    /// memory (only asked when the block ends there).
     NeedMemory(usize),
-    /// More memory would not help (unsupported layout, no room for metadata,
-    /// or no in-place path).
+    /// More memory would not help.
     No,
-}
-
-/// Bookkeeping for blocks inside memory handed over with [`add`](Self::add).
-///
-/// The [`Heap`](crate::Heap) zeroes every byte it hands out before passing the
-/// block back to the strategy, wipes the tail right after an in-place shrink, and
-/// falls back to allocate + copy + wipe whenever an in-place resize fails. So a
-/// strategy never needs to know that the data is secret.
-///
-/// # Safety
-///
-/// - `allocate` returns a pointer aligned to `layout.align()`, inside memory
-///   given to `add`, with `layout.size()` bytes that do not overlap any other
-///   live block.
-/// - `grow_in_place`/`shrink_in_place` returning `Ok` mean the block now has
-///   the new layout at the same address, with the same guarantees.
-/// - The heap only passes blocks back with the layout it last got for them.
-/// - If [`FREE_IS_ZERO`](Self::FREE_IS_ZERO) is true, the strategy never writes
-///   to the memory it manages (metadata lives elsewhere), so memory outside
-///   live blocks stays zero.
-/// - `shrink_in_place` never writes to the bytes past `new.size()`: the heap
-///   wipes them right after, which would destroy anything stored there.
-/// - [`forget_all`](Self::forget_all) must not allocate, free or touch the
-///   managed memory: it runs in a fork child, where that memory is gone, and
-///   for the process-wide pools inside the `fork` child handler, where another
-///   thread may have held the allocator's lock. Metadata on the ordinary heap
-///   is leaked rather than freed.
-/// - The strategy's `Drop` may still read the managed memory: the heap drops
-///   the strategy before it unmaps anything. After `forget_all` it must not.
-pub unsafe trait Strategy: Send {
-    /// See the trait's safety section. Lets the heap skip zeroing for
-    /// `allocate_zeroed` and `grow_zeroed`.
-    const FREE_IS_ZERO: bool = false;
-
-    /// New memory to manage, zero-filled. Often it directly follows memory
-    /// added before (the heap grows its newest region in place when it can).
-    /// May allocate metadata on the ordinary heap. On error the memory is not
-    /// used, and the heap may unmap it, so the strategy must not keep it; return
-    /// an error rather than `Ok` if none of it is usable.
-    fn add(&mut self, mem: NonNull<[u8]>) -> Result<(), Fail>;
-
-    /// Whether `ptr` is the start of a live block. The heap checks this before
-    /// it wipes and frees, so a double or foreign free inside the managed
-    /// memory is counted instead of wiping someone else's block. Return `true`
-    /// if the strategy cannot tell.
-    fn is_live(&self, ptr: NonNull<u8>) -> bool {
-        let _ = ptr;
-        true
-    }
-
-    /// How much fresh memory [`Heap::reserve`](crate::Heap::reserve) maps so
-    /// that `bytes` of it are usable: the same slack the strategy adds to
-    /// [`Fail::NeedMemory`], e.g. room to align to its own page. Returning
-    /// too little only makes `reserve` less useful, never unsafe.
-    fn bytes_to_map(&self, bytes: usize) -> usize {
-        bytes
-    }
-
-    /// A block for `layout` (`layout.size() > 0`).
-    fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail>;
-
-    /// # Safety
-    /// `ptr` is a live block of this strategy with layout `layout`. Its bytes
-    /// are already zero.
-    unsafe fn deallocate(&mut self, ptr: NonNull<u8>, layout: Layout);
-
-    /// Grow the block at `ptr` from `old` to `new` without moving it.
-    ///
-    /// # Safety
-    /// `ptr` is a live block with layout `old`; `new.size() >= old.size()`
-    /// and `ptr` is aligned to `new.align()`.
-    unsafe fn grow_in_place(
-        &mut self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<(), Fail> {
-        let _ = (ptr, old, new);
-        Err(Fail::No)
-    }
-
-    /// Shrink the block at `ptr` from `old` to `new` without moving it. Must
-    /// not write to the bytes past `new.size()`: the heap wipes them right
-    /// after, under the same lock (return `false` if the tail needs metadata).
-    ///
-    /// # Safety
-    /// `ptr` is a live block with layout `old`; `0 < new.size() <= old.size()`
-    /// and `ptr` is aligned to `new.align()`.
-    unsafe fn shrink_in_place(&mut self, ptr: NonNull<u8>, old: Layout, new: Layout) -> bool {
-        let _ = (ptr, old, new);
-        false
-    }
-
-    /// Forget all memory and blocks (fork child). See the safety section: this
-    /// must not free, because the process-wide pools call it inside the
-    /// `fork` child handler.
-    fn forget_all(&mut self);
-
-    /// Fill in the strategy-specific parts of [`PoolStats`].
-    fn stats(&self, stats: &mut PoolStats) {
-        let _ = stats;
-    }
 }
 
 /// Smallest size class: 16 bytes.
@@ -188,12 +83,11 @@ struct Block {
     loc: Loc,
 }
 
-/// The default strategy: a first-fit page heap over contiguous areas, plus
-/// power-of-two size classes (16 bytes to half a page) carved out of single
-/// pages with a bitmap each. All metadata lives on the ordinary heap, so free
-/// memory stays zero. Multi-page blocks grow in place into free pages after
-/// them, including memory the heap adds by extending the newest region.
-pub struct SizeClass {
+/// A first-fit page heap over contiguous areas, plus power-of-two size classes
+/// (16 bytes to half a page) carved out of single pages with a bitmap each.
+/// Multi-page blocks grow in place into free pages after them, including
+/// memory the heap adds by extending its newest chunk.
+pub(crate) struct Pages {
     page: usize,
     /// How far a region start (OS page aligned) can be from a page boundary.
     slack: usize,
@@ -208,27 +102,16 @@ pub struct SizeClass {
 }
 
 // SAFETY: the raw pointers are only addresses of memory owned by the heap.
-unsafe impl Send for SizeClass {}
+unsafe impl Send for Pages {}
 
-impl Default for SizeClass {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SizeClass {
-    /// Pages of the OS page size.
-    pub fn new() -> Self {
-        Self::with_page_size(crate::backing::page_size())
-    }
-
+impl Pages {
     /// Pages of `page` bytes (a power of two, at least 64), e.g. smaller ones
     /// for a small [`SliceAlloc`](crate::SliceAlloc) buffer. Pages larger than
     /// the OS page work too: memory is used from the first `page` boundary on.
-    pub fn with_page_size(page: usize) -> Self {
+    pub(crate) fn with_page_size(page: usize) -> Self {
         assert!(page.is_power_of_two() && page >= 64, "bad page size");
         let classes = (page / 2).trailing_zeros().saturating_sub(MIN_SHIFT) as usize + 1;
-        SizeClass {
+        Pages {
             page,
             slack: page.saturating_sub(crate::backing::page_size()),
             tail: None,
@@ -417,11 +300,8 @@ impl SizeClass {
     }
 }
 
-// SAFETY: see the comments on each method; metadata lives on the ordinary heap.
-unsafe impl Strategy for SizeClass {
-    const FREE_IS_ZERO: bool = true;
-
-    fn add(&mut self, mem: NonNull<[u8]>) -> Result<(), Fail> {
+impl Pages {
+    pub(crate) fn add(&mut self, mem: NonNull<[u8]>) -> Result<(), Fail> {
         // Use whole pages only. Bytes left at the end are kept for the next add
         // if it continues this one (the heap extending the region in place).
         let (mut ptr, mut len) = (mem.cast::<u8>(), mem.len());
@@ -464,15 +344,15 @@ unsafe impl Strategy for SizeClass {
         Ok(())
     }
 
-    fn is_live(&self, ptr: NonNull<u8>) -> bool {
+    pub(crate) fn is_live(&self, ptr: NonNull<u8>) -> bool {
         self.block(ptr.addr().get()).is_some()
     }
 
-    fn bytes_to_map(&self, bytes: usize) -> usize {
+    pub(crate) fn bytes_to_map(&self, bytes: usize) -> usize {
         bytes.saturating_add(self.slack)
     }
 
-    fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
+    pub(crate) fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
         let need = layout.size().max(layout.align());
         if need <= self.page / 2 {
             let shift = need.next_power_of_two().trailing_zeros().max(MIN_SHIFT);
@@ -489,7 +369,7 @@ unsafe impl Strategy for SizeClass {
         }
     }
 
-    unsafe fn deallocate(&mut self, ptr: NonNull<u8>, _: Layout) {
+    pub(crate) unsafe fn deallocate(&mut self, ptr: NonNull<u8>, _: Layout) {
         let Some(b) = self.block(ptr.addr().get()) else {
             return;
         };
@@ -522,7 +402,7 @@ unsafe impl Strategy for SizeClass {
         }
     }
 
-    unsafe fn grow_in_place(
+    pub(crate) unsafe fn grow_in_place(
         &mut self,
         ptr: NonNull<u8>,
         _: Layout,
@@ -564,7 +444,12 @@ unsafe impl Strategy for SizeClass {
         }
     }
 
-    unsafe fn shrink_in_place(&mut self, ptr: NonNull<u8>, _: Layout, new: Layout) -> bool {
+    pub(crate) unsafe fn shrink_in_place(
+        &mut self,
+        ptr: NonNull<u8>,
+        _: Layout,
+        new: Layout,
+    ) -> bool {
         let Some(b) = self.block(ptr.addr().get()) else {
             return false;
         };
@@ -585,7 +470,7 @@ unsafe impl Strategy for SizeClass {
         }
     }
 
-    fn forget_all(&mut self) {
+    pub(crate) fn forget_all(&mut self) {
         // Moved or leaked, never freed: see the trait's safety section.
         core::mem::forget(core::mem::take(&mut self.areas));
         core::mem::forget(core::mem::take(&mut self.spans));
@@ -594,7 +479,7 @@ unsafe impl Strategy for SizeClass {
         self.partial.fill(NONE);
     }
 
-    fn stats(&self, s: &mut PoolStats) {
+    pub(crate) fn stats(&self, s: &mut PoolStats) {
         for a in &self.areas {
             for p in &a.pages {
                 match p {

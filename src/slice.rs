@@ -1,35 +1,56 @@
 //! [`SliceAlloc`]: a heap over a caller-provided buffer.
 
-use crate::heap::Heap;
-use crate::strategy::{SizeClass, Strategy};
+use crate::heap::SizeClass;
+use crate::sys::Source;
 use core::alloc::{AllocError, Allocator, Layout};
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
+/// The source of a [`SliceAlloc`]: never gives out any memory.
+#[derive(Debug)]
+pub(crate) struct NoSource;
+
+// SAFETY: never hands out memory.
+unsafe impl Allocator for NoSource {
+    fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        Err(AllocError)
+    }
+    unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {}
+}
+
+// SAFETY: defaults only, and nothing is ever allocated.
+unsafe impl Source for NoSource {}
+
 /// An [`Allocator`] over memory you provide: a stack buffer, a `static`, or
-/// memory you mapped yourself. Blocks are laid out by strategy `S`, every
-/// block is zeroed when it is freed, and the whole buffer is zeroed when the
-/// `SliceAlloc` is dropped. It never grows.
+/// memory you mapped yourself. Blocks are laid out like in [`SizeClass`],
+/// every block is zeroed when it is freed, and the whole buffer is zeroed when
+/// the `SliceAlloc` is dropped. It never grows.
 ///
 /// How well the bytes are protected (swap, core dumps, other processes) is up
 /// to where the buffer lives.
-pub struct SliceAlloc<'a, S: Strategy = SizeClass> {
-    heap: Heap<S>,
+pub struct SliceAlloc<'a> {
+    heap: SizeClass<NoSource>,
     _buf: PhantomData<&'a mut [MaybeUninit<u8>]>,
 }
 
-impl<'a, S: Strategy> SliceAlloc<'a, S> {
-    /// Manage `buf` with `strategy`. Zeroes the buffer first. Fails if the
-    /// strategy cannot use it (e.g. too small for one of its pages, or no room
-    /// for metadata).
-    pub fn new(buf: &'a mut [MaybeUninit<u8>], strategy: S) -> Result<Self, AllocError> {
-        // Strategies are given zeroed memory.
+impl<'a> SliceAlloc<'a> {
+    /// Manage `buf` in pages of the OS page size. Zeroes the buffer first.
+    /// Fails if it does not hold one whole page.
+    pub fn new(buf: &'a mut [MaybeUninit<u8>]) -> Result<Self, AllocError> {
+        Self::with_page_size(buf, crate::backing::page_size())
+    }
+
+    /// Manage `buf` in pages of `page` bytes (a power of two, at least 64), e.g.
+    /// smaller ones for a small buffer. Zeroes the buffer first. Fails if it
+    /// does not hold one whole page.
+    pub fn with_page_size(buf: &'a mut [MaybeUninit<u8>], page: usize) -> Result<Self, AllocError> {
+        // The bookkeeping relies on free memory being zero.
         buf.fill(MaybeUninit::new(0));
         // SAFETY: just initialised.
         let bytes = unsafe { &mut *(buf as *mut [MaybeUninit<u8>] as *mut [u8]) };
         // SAFETY: `buf` is borrowed exclusively for 'a, which outlives the heap.
-        let heap = unsafe { Heap::fixed(NonNull::from(bytes), strategy)? };
+        let heap = unsafe { SizeClass::fixed(NonNull::from(bytes), page)? };
         Ok(SliceAlloc {
             heap,
             _buf: PhantomData,
@@ -38,7 +59,7 @@ impl<'a, S: Strategy> SliceAlloc<'a, S> {
 }
 
 // SAFETY: forwards to the heap, whose memory is the buffer borrowed for 'a.
-unsafe impl<S: Strategy> Allocator for SliceAlloc<'_, S> {
+unsafe impl Allocator for SliceAlloc<'_> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.heap.allocate(layout)
     }

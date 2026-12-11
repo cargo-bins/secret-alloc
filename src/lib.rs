@@ -11,16 +11,20 @@
 //!
 //!    Elsewhere (and under Miri) a heap mock that reports
 //!    [`BackingKind::Plain`] is used.
-//! 2. **[`Heap<S>`]: regions + a [`Strategy`].** Each region is one contiguous
-//!    reservation, committed lazily from its start; the newest region grows in
-//!    place, so large blocks stay contiguous and can grow without a copy. The
-//!    heap does all zeroing, the lock and fork handling; the strategy (the
-//!    default [`SizeClass`], or your own) only lays out blocks.
-//! 3. **Wrappers for other memory:** [`SliceAlloc`] runs a strategy over a
-//!    buffer you provide; [`ZeroOnDealloc`] adds zero-on-free to any
-//!    allocator (giving up in-place grow/shrink).
+//!    Each allocation reserves address space after it and grows in place by
+//!    committing more of it. They also implement [`Source`], which lets a
+//!    pooling allocator ask for that growth explicitly.
+//! 2. **Strategies: allocators over an underlying allocator.** [`SizeClass<A>`]
+//!    takes chunks from any [`Source`] `A` (default [`sys::Best`]) and grows
+//!    its newest chunk in place, so memory stays contiguous; it zeroes every
+//!    block it gets back and keeps in-place grow/shrink. Any other allocator
+//!    that takes its memory from a `sys` allocator works too (e.g. `talc` with
+//!    its `AllocatorSource`), wrapped in [`ZeroOnDealloc`].
+//! 3. **Wrappers for other memory:** [`SliceAlloc`] lays blocks out like
+//!    `SizeClass` in a buffer you provide; [`ZeroOnDealloc`] adds
+//!    zero-on-free to any allocator (giving up in-place grow/shrink).
 //! 4. **[`SecretAlloc<B>`]**: a zero-sized handle to one process-wide
-//!    `Heap<SizeClass>` per backend `B`:
+//!    `SizeClass` per backend `B`:
 //!
 //!    | backend | tries | default minimum |
 //!    |---|---|---|
@@ -50,37 +54,67 @@ use std::sync::OnceLock;
 mod backing;
 mod fork;
 mod heap;
+mod pages;
 mod slice;
-mod strategy;
 pub mod sys;
 #[cfg(test)]
 mod tests;
 mod wrap;
 
 pub use backing::BackingKind;
-pub use heap::Heap;
+pub use heap::SizeClass;
 pub use slice::SliceAlloc;
-pub use strategy::{Fail, SizeClass, Strategy};
-
-pub(crate) type Pool = Heap<SizeClass>;
+pub use sys::Source;
 pub use wrap::ZeroOnDealloc;
 
+pub(crate) type Pool = SizeClass<sys::Kinds>;
+
+impl Pool {
+    /// A pool over the backings in `kinds` that `cfg.min_backing` (default
+    /// `default_min`) allows.
+    pub(crate) fn from_parts(
+        cfg: PoolConfig,
+        kinds: &[BackingKind],
+        default_min: BackingKind,
+    ) -> Self {
+        let min = cfg.min_backing.unwrap_or(default_min);
+        let kinds: Vec<_> = kinds.iter().copied().filter(|k| *k <= min).collect();
+        let src = sys::Kinds {
+            #[cfg(test)]
+            working: kinds
+                .iter()
+                .copied()
+                .filter(|k| !cfg.simulated_off(*k))
+                .collect(),
+            kinds,
+            guard: !cfg.no_guard_pages,
+        };
+        SizeClass::with_config(src, cfg)
+    }
+}
+
+/// Settings for a process-wide pool ([`Backend::init`]) or a [`SizeClass`]
+/// ([`SizeClass::with_config`]). `min_backing`, `reserve_bytes` and
+/// `no_guard_pages` choose the pool's memory, so only the pools read them; a
+/// `SizeClass` gets that from its source and has [`SizeClass::reserve`].
 #[derive(Clone, Debug, Default)]
 pub struct PoolConfig {
     /// Weakest backing the pool may use; allocations fail rather than go
     /// below it. `None` means the backend's default (`Mlocked` for [`Auto`]).
     pub min_backing: Option<BackingKind>,
-    /// Bytes mapped up front by [`Backend::init`] (at least one page). Only
-    /// the process-wide pools read it; for a [`Heap`] call [`Heap::reserve`].
+    /// Bytes mapped up front by [`Backend::init`] (at least one page).
     pub reserve_bytes: usize,
-    /// Disable the `PROT_NONE` page before and after every region.
+    /// Disable the `PROT_NONE` page before and after every chunk.
     pub no_guard_pages: bool,
-    /// How much to commit at a time when the pool needs memory (default 64 KiB).
+    /// How much to take at a time when the heap needs memory (default 64 KiB).
     pub chunk_bytes: Option<usize>,
-    /// Address space reserved per region, committed lazily from its start
-    /// (default 1 GiB on 64-bit targets, 16 MiB elsewhere). The newest region
-    /// grows in place until this is used up.
+    /// Address space to keep for each chunk to grow into in place (default
+    /// 1 GiB on 64-bit targets, 16 MiB elsewhere), for sources that can.
     pub region_bytes: Option<usize>,
+    /// Page size of the heap's bookkeeping (a power of two, at least 64;
+    /// default: the OS page size). Small blocks share a page; larger ones are
+    /// runs of whole pages.
+    pub page_bytes: Option<usize>,
     /// Called, after the pool lock is released, each time the pool starts
     /// using a backing weaker than any it used before and weaker than its
     /// first choice (so at most twice for [`Auto`]; again in a fork child).
@@ -92,10 +126,20 @@ pub struct PoolConfig {
     pub(crate) simulate_no_mlock: bool,
 }
 
-/// Counters from [`SecretAlloc::stats`] or [`Heap::stats`]. The heap fills in
-/// the backing, region and fork counters; the block counters (`free_pages` to
-/// `run_bytes`) come from [`Strategy::stats`], and their names follow
-/// [`SizeClass`], so another strategy may leave them at zero.
+#[cfg(test)]
+impl PoolConfig {
+    fn simulated_off(&self, kind: BackingKind) -> bool {
+        match kind {
+            BackingKind::MemfdSecret => self.simulate_no_memfd_secret,
+            BackingKind::Mlocked => self.simulate_no_mlock,
+            BackingKind::Plain => false,
+        }
+    }
+}
+
+/// Counters from [`Backend::stats`] or [`SizeClass::stats`]. `regions` counts
+/// chunks; memory whose source does not report its backing counts as
+/// `plain_bytes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
     pub regions: usize,
@@ -161,11 +205,14 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
         if !fork::registered() {
             return Err(InitError::AtFork);
         }
-        pool.with(|p| {
-            if p.kinds.is_empty() {
+        pool.with(|p, src| {
+            if src.kinds.is_empty() {
                 return Err(InitError::NoBacking);
             }
-            p.reserve(reserve).map_err(|_| InitError::Reserve)
+            p.reserve(src, reserve)
+                .ok()
+                .flatten()
+                .ok_or(InitError::Reserve)
         })
     }
 
@@ -193,8 +240,7 @@ fn pool<B: Backend>() -> &'static Pool {
 /// creation lock, so `fork` never sees a half-created pool.
 fn new_pool<B: Backend>(cfg: impl FnOnce() -> PoolConfig) -> &'static Pool {
     let _creating = fork::creating();
-    POOLS[B::INDEX]
-        .get_or_init(|| Pool::from_parts(cfg(), B::KINDS, B::DEFAULT_MIN, SizeClass::new()))
+    POOLS[B::INDEX].get_or_init(|| Pool::from_parts(cfg(), B::KINDS, B::DEFAULT_MIN))
 }
 
 macro_rules! backends {

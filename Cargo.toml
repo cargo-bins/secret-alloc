@@ -14,3 +14,7 @@ zeroize = "1.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
+
+[dev-dependencies]
+allocator-api2 = "0.4"
+talc = "5"

@@ -65,6 +65,14 @@
 - `SliceAlloc`：在调用者给的缓冲区上跑策略，drop 时清零整块缓冲区。`ZeroOnDealloc<A>`：给任意 Allocator 加释放清零，代价是没有原地 grow/shrink。
 - fork：进程级池仍在 fork 子进程里立即重置；用户自建的 `Heap` 在子进程里第一次使用时按 fork 代数惰性重置（fork 时不能有别的线程正在用它）。
 
+## Strategy 改为包装底层 Allocator（PR #1 review，2026-12-11）
+
+- 去掉 `Strategy` trait 和 `Heap<S>`。策略就是一个 Allocator，从底层 Allocator 要内存或复用已有内存：`SizeClass<A: Source = sys::Best>`。
+- `Source`：底层 Allocator 的扩展 trait，方法都有默认实现。`allocate_growable` 分配时预留原地增长的地址空间；`grow_in_place` 不移动地变大（`Allocator::grow` 可以移动，而策略的活块在 chunk 里，不能移动）；`backings`/`backing_of` 用于统计和 `on_degrade`。`sys` 的各分配器都实现了它，`Global`/`System` 用默认实现。
+- 内存管理、fork 隔离、memfd 文件都交给 `sys` 层：`SizeClass` 的 chunk 都是 `sys` 分配，fork 子进程里由 `sys` 注册表立即隔离；`SizeClass` 只在子进程里忘掉 chunk 和簿记。
+- `SizeClass` 自己清零，保留原地 grow/shrink（见卡片上的选择）；第三方分配器（例如 talc 5 的 `AllocatorSource`，它用 allocator-api2 的 trait，需要一个小适配器）套 `ZeroOnDealloc`，测试里有示例。
+- `SliceAlloc` 现在固定用 `SizeClass` 的布局，`SliceAlloc::with_page_size` 指定页大小。
+
 ## 没做
 
 mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性扫描、loom、`with_secret` 闭包 API。

@@ -36,7 +36,6 @@ mod imp {
     use super::CREATE;
     use crate::POOLS;
     use crate::heap::Inner;
-    use crate::strategy::SizeClass;
     use crate::sys::{Registry, registry};
     use core::cell::Cell;
     use core::mem::ManuallyDrop;
@@ -50,7 +49,7 @@ mod imp {
 
     type Guards = (
         MutexGuard<'static, ()>,
-        [Option<MutexGuard<'static, Inner<SizeClass>>>; 4],
+        [Option<MutexGuard<'static, Inner>>; 4],
         MutexGuard<'static, Registry>,
         MemFds,
     );

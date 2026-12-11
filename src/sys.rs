@@ -16,9 +16,9 @@
 //!   keeps its own file descriptor open so that it can grow, so about a
 //!   thousand of them reach the usual `RLIMIT_NOFILE` soft limit of 1024. Then
 //!   `MemfdSecret` fails and `Best` falls back to `mlock`. Use a
-//!   [`Heap`](crate::Heap) for many small allocations.
+//!   [`SizeClass`](crate::SizeClass) for many small allocations.
 //! - On Windows a process can only lock about its minimum working set
-//!   (roughly 200 KiB by default), so [`VirtualLock`] fails after a few
+//!   (roughly 200 KiB by default), so `VirtualLock` fails after a few
 //!   allocations unless the application raises it with
 //!   `SetProcessWorkingSetSize`. This crate does not change it for you.
 
@@ -61,7 +61,13 @@ impl Registry {
         self.dead.append(&mut self.live);
     }
 
-    fn map(&mut self, len: usize, kind: BackingKind) -> Result<NonNull<u8>, AllocError> {
+    fn map(
+        &mut self,
+        len: usize,
+        reserve: usize,
+        kind: BackingKind,
+        guard: bool,
+    ) -> Result<NonNull<u8>, AllocError> {
         crate::fork::register();
         if !crate::fork::registered() {
             return Err(AllocError);
@@ -70,7 +76,7 @@ impl Registry {
         let dead_needed = self.live.len() + 1;
         self.dead.try_reserve(dead_needed).map_err(|_| AllocError)?;
         // Under the lock, so a fork cannot happen between mapping and recording.
-        let m = Mapping::new(len, reserve_for(len), kind, true).map_err(|e| {
+        let m = Mapping::new(len, reserve.max(len), kind, guard).map_err(|e| {
             if kind == BackingKind::MemfdSecret
                 && (e.kind() == std::io::ErrorKind::Unsupported
                     || e.raw_os_error() == Some(libc::EPERM))
@@ -152,6 +158,17 @@ fn dangling(layout: Layout) -> NonNull<[u8]> {
 
 /// Map a new allocation from the first of `kinds` that works.
 fn allocate(kinds: &[BackingKind], layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    allocate_with(kinds, layout, None, true)
+}
+
+/// Like [`allocate`], reserving `reserve` bytes of address space (default:
+/// [`reserve_for`]) to grow into, with or without guard pages.
+fn allocate_with(
+    kinds: &[BackingKind],
+    layout: Layout,
+    reserve: Option<usize>,
+    guard: bool,
+) -> Result<NonNull<[u8]>, AllocError> {
     if layout.size() == 0 {
         return Ok(dangling(layout));
     }
@@ -163,12 +180,16 @@ fn allocate(kinds: &[BackingKind], layout: Layout) -> Result<NonNull<[u8]>, Allo
         .size()
         .checked_next_multiple_of(page)
         .ok_or(AllocError)?;
+    let reserve = match reserve {
+        Some(r) => r.checked_next_multiple_of(page).ok_or(AllocError)?,
+        None => reserve_for(len),
+    };
     let mut reg = registry();
     for &kind in kinds {
         if kind == BackingKind::MemfdSecret && MEMFD_UNSUPPORTED.load(Ordering::Relaxed) {
             continue;
         }
-        if let Ok(p) = reg.map(len, kind) {
+        if let Ok(p) = reg.map(len, reserve, kind, guard) {
             // Fresh mappings are zero.
             return Ok(NonNull::slice_from_raw_parts(p, len));
         }
@@ -183,6 +204,96 @@ unsafe fn deallocate(ptr: NonNull<u8>, layout: Layout) {
         registry().unmap(ptr.addr().get());
     }
 }
+
+/// Grow the allocation at `ptr` to at least `new.size()` bytes without moving
+/// it; returns its new length.
+fn grow_in_place(ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<usize, AllocError> {
+    if old.size() == 0 || !ptr.addr().get().is_multiple_of(new.align()) {
+        return Err(AllocError);
+    }
+    registry()
+        .extend(ptr.addr().get(), new.size())
+        .ok_or(AllocError)
+}
+
+/// Memory for a pooling allocator such as [`SizeClass`](crate::SizeClass): an
+/// [`Allocator`] that can also grow a block without moving it and say how its
+/// blocks are backed. Every method has a default, so any allocator can be a
+/// source with an empty `unsafe impl` (its blocks then never grow in place).
+///
+/// # Safety
+/// - `allocate_growable` returns zeroed memory, like `allocate_zeroed`.
+/// - `grow_in_place` returning `Ok(len)` means the block at `ptr` is now
+///   `len >= new.size()` bytes long at the same address, the new bytes are
+///   zero, and its layout for `deallocate` is `len` bytes with `new.align()`.
+pub unsafe trait Source: Allocator {
+    /// A zeroed block of at least `layout.size()` bytes that can later grow in
+    /// place up to about `reserve` bytes.
+    fn allocate_growable(
+        &self,
+        layout: Layout,
+        reserve: usize,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let _ = reserve;
+        self.allocate_zeroed(layout)
+    }
+
+    /// Grow the block at `ptr` from `old` to at least `new` without moving it.
+    ///
+    /// # Safety
+    /// As [`Allocator::grow`]: `ptr` is a live block of this allocator with
+    /// layout `old`, and `new.size() >= old.size()`.
+    unsafe fn grow_in_place(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<usize, AllocError> {
+        let _ = (ptr, old, new);
+        Err(AllocError)
+    }
+
+    /// Mechanisms tried for a new block, strongest first (empty if unknown).
+    fn backings(&self) -> &[BackingKind] {
+        &[]
+    }
+
+    /// How the live block at `ptr` is backed, if known.
+    fn backing_of(&self, ptr: NonNull<u8>) -> Option<BackingKind> {
+        let _ = ptr;
+        None
+    }
+}
+
+// SAFETY: forwards to `A`.
+unsafe impl<A: Source + ?Sized> Source for &A {
+    fn allocate_growable(
+        &self,
+        layout: Layout,
+        reserve: usize,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        (**self).allocate_growable(layout, reserve)
+    }
+    unsafe fn grow_in_place(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<usize, AllocError> {
+        unsafe { (**self).grow_in_place(ptr, old, new) }
+    }
+    fn backings(&self) -> &[BackingKind] {
+        (**self).backings()
+    }
+    fn backing_of(&self, ptr: NonNull<u8>) -> Option<BackingKind> {
+        (**self).backing_of(ptr)
+    }
+}
+
+// SAFETY: defaults only.
+unsafe impl Source for std::alloc::Global {}
+// SAFETY: defaults only.
+unsafe impl Source for std::alloc::System {}
 
 /// # Safety
 /// As [`Allocator::grow`].
@@ -292,7 +403,92 @@ macro_rules! sys_allocator {
                 unsafe { shrink(Self::KINDS, ptr, old, new) }
             }
         }
+
+        // SAFETY: fresh mappings and newly committed pages are zero.
+        $(#[$m])*
+        unsafe impl Source for $name {
+            fn allocate_growable(
+                &self,
+                layout: Layout,
+                reserve: usize,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                allocate_with(Self::KINDS, layout, Some(reserve), true)
+            }
+            unsafe fn grow_in_place(
+                &self,
+                ptr: NonNull<u8>,
+                old: Layout,
+                new: Layout,
+            ) -> Result<usize, AllocError> {
+                grow_in_place(ptr, old, new)
+            }
+            fn backings(&self) -> &[BackingKind] {
+                Self::KINDS
+            }
+            fn backing_of(&self, ptr: NonNull<u8>) -> Option<BackingKind> {
+                backing_of(ptr)
+            }
+        }
     };
+}
+
+/// The mechanisms of a process-wide pool, chosen at run time from its
+/// [`PoolConfig`](crate::PoolConfig).
+#[derive(Debug)]
+pub(crate) struct Kinds {
+    pub(crate) kinds: Vec<BackingKind>,
+    pub(crate) guard: bool,
+    /// Test-only: the kinds that do not fail as if unsupported.
+    #[cfg(test)]
+    pub(crate) working: Vec<BackingKind>,
+}
+
+impl Kinds {
+    fn usable(&self) -> &[BackingKind] {
+        #[cfg(test)]
+        return &self.working;
+        #[cfg(not(test))]
+        &self.kinds
+    }
+}
+
+// SAFETY: as the sys allocators.
+unsafe impl Allocator for Kinds {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        allocate_with(self.usable(), layout, None, self.guard)
+    }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { deallocate(ptr, layout) }
+    }
+}
+
+// SAFETY: as the sys allocators.
+unsafe impl Source for Kinds {
+    fn allocate_growable(
+        &self,
+        layout: Layout,
+        reserve: usize,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        allocate_with(self.usable(), layout, Some(reserve), self.guard)
+    }
+    unsafe fn grow_in_place(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<usize, AllocError> {
+        #[cfg(test)]
+        if backing_of(ptr).is_some_and(|k| !self.working.contains(&k)) {
+            return Err(AllocError);
+        }
+        grow_in_place(ptr, old, new)
+    }
+    fn backings(&self) -> &[BackingKind] {
+        &self.kinds
+    }
+    fn backing_of(&self, ptr: NonNull<u8>) -> Option<BackingKind> {
+        backing_of(ptr)
+    }
 }
 
 sys_allocator! {

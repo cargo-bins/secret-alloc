@@ -122,13 +122,8 @@ impl Mapping {
         start < base + self.area_len && base < start + len
     }
 
-    /// Whether `addr` is in the usable part.
-    pub(crate) fn contains(&self, addr: usize) -> bool {
-        addr.wrapping_sub(self.base.addr().get()) < self.len
-    }
-
     /// Address of the end of the usable part.
-    #[cfg_attr(not(any(test, all(target_os = "linux", not(miri)))), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
     pub(crate) fn end(&self) -> usize {
         self.base.addr().get() + self.len
     }

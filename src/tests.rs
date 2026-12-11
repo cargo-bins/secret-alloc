@@ -6,7 +6,7 @@ const PATTERN: u8 = 0xA5;
 /// Pool-logic tests use ordinary pages: on newer kernels memfd_secret is
 /// charged per user, and parallel tests would eat each other's budget.
 fn pool_new(cfg: PoolConfig, kinds: &[BackingKind], min: BackingKind) -> Pool {
-    Pool::from_parts(cfg, kinds, min, SizeClass::new())
+    Pool::from_parts(cfg, kinds, min)
 }
 
 fn plain() -> Pool {
@@ -451,94 +451,94 @@ fn newest_region_grows_in_place_and_blocks_grow_with_it() {
     unsafe { pool.deallocate(b.cast(), big) };
 }
 
-/// A strategy that keeps its free list inside freed blocks, like many
-/// general-purpose allocators: the heap must still zero what it hands out.
-#[derive(Default)]
-struct InBandFreeList {
-    mem: Vec<NonNull<[u8]>>,
-    next: usize,
-    end: usize,
-    /// Free 64-byte blocks; the link is also written into the block.
-    free: Vec<usize>,
-}
+/// allocator-api2's view of a core allocator (talc implements and expects
+/// allocator-api2's `Allocator` trait).
+#[derive(Debug)]
+struct Api2<A>(A);
 
-const BLOCK: usize = 64;
-
-unsafe impl Send for InBandFreeList {}
-
-unsafe impl Strategy for InBandFreeList {
-    fn add(&mut self, mem: NonNull<[u8]>) -> Result<(), Fail> {
-        let start = mem.cast::<u8>().addr().get();
-        self.mem.push(mem);
-        if self.end != start {
-            self.next = start;
-        }
-        self.end = start + mem.len();
-        Ok(())
+unsafe impl<A: Allocator> allocator_api2::alloc::Allocator for Api2<A> {
+    fn allocate(&self, l: Layout) -> Result<NonNull<[u8]>, allocator_api2::alloc::AllocError> {
+        self.0
+            .allocate(l)
+            .map_err(|_| allocator_api2::alloc::AllocError)
     }
-    fn is_live(&self, _: NonNull<u8>) -> bool {
-        true
-    }
-    fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
-        if layout.size() > BLOCK || layout.align() > BLOCK {
-            return Err(Fail::No);
-        }
-        let addr = match self.free.pop() {
-            Some(a) => a,
-            None if self.end - self.next >= BLOCK => {
-                self.next += BLOCK;
-                self.next - BLOCK
-            }
-            None => return Err(Fail::NeedMemory(BLOCK)),
-        };
-        let m = self
-            .mem
-            .iter()
-            .find(|m| addr.wrapping_sub(m.cast::<u8>().addr().get()) < m.len())
-            .unwrap();
-        // Provenance from the memory the heap handed over.
-        let base = m.cast::<u8>();
-        Ok(unsafe { base.add(addr - base.addr().get()) })
-    }
-    unsafe fn deallocate(&mut self, ptr: NonNull<u8>, layout: Layout) {
-        let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), layout.size()) };
-        assert!(bytes.iter().all(|b| *b == 0), "heap must wipe before free");
-        // Metadata in the freed block.
-        unsafe { ptr.as_ptr().write_bytes(0xEE, BLOCK) };
-        self.free.push(ptr.addr().get());
-    }
-    fn forget_all(&mut self) {
-        core::mem::forget(core::mem::take(&mut self.mem));
-        core::mem::forget(core::mem::take(&mut self.free));
+    unsafe fn deallocate(&self, p: NonNull<u8>, l: Layout) {
+        unsafe { self.0.deallocate(p, l) }
     }
 }
 
+/// The core view of an allocator-api2 allocator, asserting that every block
+/// comes back zeroed.
+struct CoreChecked<A> {
+    inner: A,
+    frees: core::cell::Cell<usize>,
+}
+
+unsafe impl<A: allocator_api2::alloc::Allocator> Allocator for CoreChecked<A> {
+    fn allocate(&self, l: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.inner.allocate(l).map_err(|_| AllocError)
+    }
+    unsafe fn deallocate(&self, p: NonNull<u8>, l: Layout) {
+        let bytes = unsafe { core::slice::from_raw_parts(p.as_ptr(), l.size()) };
+        assert!(bytes.iter().all(|b| *b == 0), "freed without zeroing");
+        self.frees.set(self.frees.get() + 1);
+        unsafe { self.inner.deallocate(p, l) }
+    }
+}
+
+/// A third-party allocator as the strategy: talc, taking its memory from a
+/// sys allocator, with zero-on-free from the wrapper.
 #[test]
-fn heap_zeroes_for_strategies_with_in_band_metadata() {
-    let heap = Heap::with_backend::<Plain>(InBandFreeList::default(), PoolConfig::default());
-    let l = Layout::from_size_align(48, 8).unwrap();
-    let a = heap.allocate(l).unwrap();
-    unsafe {
-        a.cast::<u8>().as_ptr().write_bytes(PATTERN, 48);
-        heap.deallocate(a.cast(), l);
-    }
-    // Same block again, now holding the strategy's metadata.
-    let z = heap.allocate_zeroed(l).unwrap();
-    assert_eq!(z.cast::<u8>(), a.cast::<u8>());
-    assert!(unsafe { z.as_ref() }.iter().all(|b| *b == 0));
-    unsafe { heap.deallocate(z.cast(), l) };
-    // No in-place resizing: grows by copy + wipe through the heap.
+#[cfg_attr(miri, ignore = "talc's pointer tricks are out of scope here")]
+fn third_party_strategy_over_a_sys_allocator() {
+    let talc = talc::TalcCell::new(talc::source::AllocatorSource::with_block_size(
+        Api2(sys::Plain),
+        64 << 10,
+    ));
+    let checked = CoreChecked {
+        inner: &talc,
+        frees: Default::default(),
+    };
+    let a = ZeroOnDealloc(&checked);
+    let mut v: Vec<u8, _> = Vec::new_in(&a);
+    v.extend_from_slice(b"test pattern, not a secret");
+    v.resize(100_000, PATTERN); // more than one talc block; moves
+    v.truncate(4);
+    v.shrink_to_fit();
+    assert_eq!(&v[..], b"test");
+    let b = Box::new_in([PATTERN; 40], &a);
+    drop((v, b));
+    // Grow, shrink, and the two drops.
+    assert_eq!(checked.frees.get(), 4);
+}
+
+/// Our heap over an allocator that is not a sys one: no in-place chunk
+/// growth, chunks wiped and returned on drop.
+#[test]
+fn size_class_over_any_allocator() {
+    let heap = SizeClass::with_config(
+        std::alloc::Global,
+        PoolConfig {
+            chunk_bytes: Some(4096),
+            ..Default::default()
+        },
+    );
     let mut v: Vec<u8, _> = Vec::new_in(&heap);
-    v.extend_from_slice(b"test pattern");
-    v.extend_from_slice(b" more");
-    assert_eq!(&v[..], b"test pattern more");
+    v.extend_from_slice(b"test pattern, not a secret");
+    v.resize(20_000, PATTERN);
+    let w: Vec<Box<u64, _>> = (0..100).map(|i| Box::new_in(i, &heap)).collect();
+    assert!(heap.stats().regions >= 2);
+    assert_eq!(heap.backing_kind(), None);
+    assert!(w.iter().enumerate().all(|(i, b)| **b == i as u64));
+    drop((v, w));
+    assert!(heap.lock().all_free_memory_zero());
 }
 
 #[test]
 fn slice_alloc_wipes_its_buffer() {
     let mut buf = [core::mem::MaybeUninit::new(PATTERN); 8192];
     {
-        let a = SliceAlloc::new(&mut buf, SizeClass::with_page_size(512)).unwrap();
+        let a = SliceAlloc::with_page_size(&mut buf, 512).unwrap();
         let mut v: Vec<u8, _> = Vec::new_in(&a);
         v.extend_from_slice(b"test pattern, not a secret");
         v.resize(1500, PATTERN);
@@ -558,11 +558,11 @@ fn slice_alloc_refuses_buffers_without_a_whole_page() {
     struct Aligned([MaybeUninit<u8>; 2048]);
     let mut buf = Aligned([MaybeUninit::new(PATTERN); 2048]);
     // Smaller than one page.
-    assert!(SliceAlloc::new(&mut buf.0[..1000], SizeClass::with_page_size(1024)).is_err());
+    assert!(SliceAlloc::with_page_size(&mut buf.0[..1000], 1024).is_err());
     // Big enough, but no page boundary with a whole page after it.
-    assert!(SliceAlloc::new(&mut buf.0[1..1100], SizeClass::with_page_size(1024)).is_err());
+    assert!(SliceAlloc::with_page_size(&mut buf.0[1..1100], 1024).is_err());
     // A whole page.
-    let a = SliceAlloc::new(&mut buf.0[1..2048], SizeClass::with_page_size(1024)).unwrap();
+    let a = SliceAlloc::with_page_size(&mut buf.0[1..2048], 1024).unwrap();
     let b = Box::new_in(7u64, &a);
     assert_eq!(*b, 7);
 }
@@ -574,10 +574,11 @@ fn slice_alloc_refuses_buffers_without_a_whole_page() {
 fn strategy_pages_larger_than_os_pages() {
     let os = plain().lock().page_size();
     let page = 16 * os;
-    let heap = Heap::with_backend::<Plain>(
-        SizeClass::with_page_size(page),
+    let heap = SizeClass::with_config(
+        sys::Plain,
         PoolConfig {
             chunk_bytes: Some(os),
+            page_bytes: Some(page),
             ..Default::default()
         },
     );
@@ -597,7 +598,13 @@ fn strategy_pages_larger_than_os_pages() {
     let lost = s.plain_bytes - pages * page;
     assert!(lost < 2 * page, "{lost} bytes not usable");
     // `reserve` maps enough to hold a whole page too.
-    let heap = Heap::with_backend::<Plain>(SizeClass::with_page_size(page), Default::default());
+    let heap = SizeClass::with_config(
+        sys::Plain,
+        PoolConfig {
+            page_bytes: Some(page),
+            ..Default::default()
+        },
+    );
     heap.reserve(page).unwrap();
     assert!(heap.stats().free_pages >= 1);
 }
@@ -931,7 +938,7 @@ mod linux {
     /// first use in a fork child.
     #[test]
     fn user_heaps_reset_lazily_after_fork() {
-        let heap = Heap::with_backend::<Plain>(SizeClass::new(), PoolConfig::default());
+        let heap = SizeClass::new_in(sys::Plain);
         let l = Layout::from_size_align(64, 8).unwrap();
         let p = heap.allocate(l).unwrap().cast::<u8>();
         unsafe { p.as_ptr().write_bytes(PATTERN, 64) };
@@ -960,31 +967,21 @@ mod linux {
         unsafe { heap.deallocate(p, l) };
     }
 
-    /// Dropping a heap in a fork child before using it must not unmap the
-    /// parent's (uninherited) regions, where the child may have mapped
-    /// something else since.
+    /// Dropping a heap in a fork child before using it must not give the
+    /// parent's (uninherited) chunks back: they are fenced off, and must stay
+    /// so.
     #[test]
-    fn dropping_a_heap_in_a_fork_child_leaves_new_mappings_alone() {
-        let heap = Heap::with_backend::<Plain>(SizeClass::new(), PoolConfig::default());
+    fn dropping_a_heap_in_a_fork_child_keeps_the_fence() {
+        let heap = SizeClass::new_in(sys::Plain);
         let l = Layout::from_size_align(64, 8).unwrap();
         let p = heap.allocate(l).unwrap().cast::<u8>();
-        let pg = crate::backing::page_size();
-        let page = p.addr().get() & !(pg - 1);
-        let st = in_child(|| unsafe {
-            let q = libc::mmap(
-                page as *mut libc::c_void,
-                pg,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-                -1,
-                0,
-            );
-            if q.addr() != page {
+        let addr = p.addr().get();
+        let st = in_child(|| {
+            if maps_perms(addr).as_deref() != Some("---p") {
                 return 60;
             }
-            q.cast::<u8>().write(PATTERN);
             drop(heap);
-            if maps_perms(page).as_deref() != Some("rw-p") || q.cast::<u8>().read() != PATTERN {
+            if maps_perms(addr).as_deref() != Some("---p") {
                 return 61;
             }
             0
@@ -1008,7 +1005,7 @@ mod linux {
         if !memfd_secret_available() {
             return;
         }
-        let heap = Heap::with_backend::<MemfdSecret>(SizeClass::new(), PoolConfig::default());
+        let heap = SizeClass::new_in(sys::MemfdSecret);
         let l = Layout::from_size_align(64, 8).unwrap();
         let Ok(p) = heap.allocate(l) else {
             eprintln!("memfd_secret mapping refused (RLIMIT_MEMLOCK?), skipping");
@@ -1036,8 +1033,8 @@ mod linux {
         let t = std::thread::spawn(|| {
             let l = Layout::from_size_align(64, 8).unwrap();
             while !STOP.load(Ordering::Relaxed) {
-                let heap = Heap::with_backend::<MemfdSecret>(
-                    SizeClass::new(),
+                let heap = SizeClass::with_config(
+                    sys::MemfdSecret,
                     PoolConfig {
                         region_bytes: Some(1 << 16),
                         ..Default::default()
@@ -1046,6 +1043,9 @@ mod linux {
                 if let Ok(p) = heap.allocate(l) {
                     unsafe { heap.deallocate(p.cast(), l) };
                 }
+                // The sys registry lock is not fair: give `fork` a chance
+                // to take it.
+                std::thread::sleep(std::time::Duration::from_micros(20));
             }
         });
         let mut leaked = 0;
