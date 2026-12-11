@@ -1177,6 +1177,67 @@ mod linux {
         })
     }
 
+    /// `VmFlags` of the mapping that holds `addr`, from `/proc/self/smaps`.
+    fn vm_flags(addr: usize) -> Option<String> {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+        let mut inside = false;
+        for l in smaps.lines() {
+            if let Some(flags) = l.strip_prefix("VmFlags:") {
+                if inside {
+                    return Some(flags.trim().to_owned());
+                }
+            } else if let Some((range, _)) = l.split_once(' ')
+                && let Some((s, e)) = range.split_once('-')
+                && let (Ok(s), Ok(e)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+            {
+                inside = s <= addr && addr < e;
+            }
+        }
+        None
+    }
+
+    /// A failed in-place grow leaves the rest of the reservation as it was:
+    /// `PROT_NONE` and inherited by fork children (no `dc`), not a hole.
+    #[test]
+    fn failed_mlock_grow_keeps_the_placeholder_inherited() {
+        let st = in_child(|| unsafe {
+            // A tiny mlock budget, without CAP_IPC_LOCK (which ignores it).
+            let lim = libc::rlimit {
+                rlim_cur: 64 << 10,
+                rlim_max: 64 << 10,
+            };
+            if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
+                return 70;
+            }
+            if libc::geteuid() == 0 && (libc::setgid(65534) != 0 || libc::setuid(65534) != 0) {
+                return 71;
+            }
+            let pg = crate::backing::page_size();
+            let Ok(p) =
+                sys::Mlock.allocate_growable(Layout::from_size_align(pg, pg).unwrap(), 4 << 20)
+            else {
+                return 72;
+            };
+            let (ptr, len) = (p.cast::<u8>(), p.len());
+            let old = Layout::from_size_align(len, pg).unwrap();
+            let new = Layout::from_size_align(1 << 20, pg).unwrap();
+            if sys::Mlock.grow_in_place(ptr, old, new).is_ok() {
+                return 73;
+            }
+            let tail = ptr.addr().get() + len;
+            if maps_perms(tail).as_deref() != Some("---p") {
+                return 74;
+            }
+            match vm_flags(tail) {
+                Some(f) if !f.split(' ').any(|f| f == "dc") => {}
+                _ => return 75,
+            }
+            sys::Mlock.deallocate(ptr, old);
+            0
+        });
+        assert_eq!(exit_code(st), 0);
+    }
+
     #[test]
     fn guard_pages_surround_regions() {
         let pg = plain().lock().page_size();
