@@ -24,7 +24,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: uname -r && ulimit -l
       - run: cargo test
-      - name: Fork race stress test
+      - name: Slow tests (fork race stress test, depth-5 refinement check)
         run: cargo test --release -- --ignored
       - name: Test as root (exercises dropping CAP_IPC_LOCK in the memlock test)
         run: |
@@ -57,18 +57,6 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal -c clippy -t ${{ matrix.target }} && rustup default stable
       - run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
-
-  kani:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Install Kani
-        run: cargo install --locked kani-verifier@0.68.0 && cargo kani setup
-      - name: Check the proofs in src/proofs.rs
-        run: cargo kani
 
   miri:
     runs-on: ubuntu-latest

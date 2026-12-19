@@ -21,8 +21,8 @@
 //! The refinement is checked step by step (`src/refine.rs`): after each
 //! operation on the real heap, the spec takes the same operation with the
 //! address the heap chose, and the relation must still hold. That runs for
-//! every sequence of up to four operations on a small heap, and for long
-//! random sequences on real heaps.
+//! every sequence of operations on a small heap that reaches a new state (up
+//! to four or five operations), and for long random sequences on real heaps.
 
 use core::alloc::Layout;
 

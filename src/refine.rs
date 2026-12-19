@@ -279,6 +279,10 @@ impl Small {
             step(&mut s.spec, p.addr().get(), old, new, to).unwrap();
             if let Some(q) = got {
                 s.live[i] = (q, new);
+                if grow {
+                    // Secrets in the added bytes too.
+                    s.fill(q, old.size(), new.size(), fill);
+                }
             }
         };
         match op {
@@ -288,11 +292,7 @@ impl Small {
                 self.spec.allocate(l, got.map(|p| p.addr().get())).unwrap();
                 if let Some(p) = got {
                     // A whole block of secrets.
-                    // SAFETY: a live block of `l.size()` bytes.
-                    unsafe { p.write_bytes(fill, l.size()) };
-                    for off in 0..l.size() {
-                        self.spec.write(p.addr().get(), off, fill);
-                    }
+                    self.fill(p, 0, l.size(), fill);
                     self.live.push((p, l));
                 }
             }
@@ -307,8 +307,34 @@ impl Small {
         }
     }
 
-    /// What identifies the state (contents aside): block offsets and sizes.
-    fn key(&self) -> Vec<(usize, usize, usize)> {
+    /// The client writes `fill` into bytes `from..to` of the live block `p`.
+    fn fill(&mut self, p: NonNull<u8>, from: usize, to: usize, fill: u8) {
+        // SAFETY: a live block of at least `to` bytes.
+        unsafe { p.add(from).write_bytes(fill, to - from) };
+        for off in from..to {
+            self.spec.write(p.addr().get(), off, fill);
+        }
+    }
+
+    /// With nothing live, any block of up to a page must fit: at most one
+    /// page per size class is kept as a span, so a free page is left. (The
+    /// spec lets any call fail, so this is checked apart from it.)
+    fn check_progress(&self) {
+        if !self.live.is_empty() {
+            return;
+        }
+        for l in (0..SIZES.len() * ALIGNS.len()).map(small_layout) {
+            if l.size() <= PAGE && l.align() <= PAGE {
+                let p = self.heap.allocate(l).expect("an empty heap has room");
+                // SAFETY: just allocated with `l`.
+                unsafe { self.heap.deallocate(p.cast(), l) };
+            }
+        }
+    }
+
+    /// What identifies the state (contents aside): the blocks with their
+    /// requested lengths, and the bookkeeping's whole internal state.
+    fn key(&self) -> (Vec<(usize, usize, usize)>, Vec<u64>) {
         let g = self.heap.lock();
         let view = g.view();
         let base = view.managed[0].0;
@@ -326,7 +352,7 @@ impl Small {
             })
             .collect();
         k.sort_unstable();
-        k
+        (k, g.state_key())
     }
 
     fn check(&self) {
@@ -348,18 +374,15 @@ fn replay(path: &[Op]) -> Small {
     s
 }
 
-/// Model checking by enumeration: every sequence of up to `DEPTH` calls on a
-/// four-page heap, over the layouts above, refines the spec (and keeps every
-/// contract and invariant). States that differ only in contents are explored
-/// once.
-#[test]
-#[cfg_attr(miri, ignore = "hundreds of thousands of sequences")]
-fn every_short_sequence_refines_spec() {
-    const DEPTH: usize = 4;
+/// Model checking by enumeration: from an empty four-page heap, every
+/// sequence of calls over the layouts above that reaches a new state, up to
+/// `depth` calls, refines the spec (and keeps every contract and invariant).
+/// A state is the blocks with their lengths plus the bookkeeping's whole
+/// internal state; states that differ only in contents are explored once.
+fn explore(depth: usize) -> usize {
     let mut seen = std::collections::HashSet::new();
     let mut frontier = vec![Vec::new()];
-    let mut states = 0;
-    for _ in 0..DEPTH {
+    for _ in 0..depth {
         let mut next = Vec::new();
         for path in frontier {
             let live = replay(&path).live;
@@ -383,12 +406,46 @@ fn every_short_sequence_refines_spec() {
                 let s = replay(&p);
                 s.check();
                 if seen.insert(s.key()) {
-                    states += 1;
+                    s.check_progress();
                     next.push(p);
                 }
             }
         }
         frontier = next;
     }
-    assert!(states > 1000, "only {states} states");
+    seen.len()
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "hundreds of thousands of sequences")]
+fn every_new_state_up_to_four_calls_refines_spec() {
+    // 29,525 states.
+    assert!(explore(4) > 25_000);
+}
+
+/// Depth 5 reaches more paths (e.g. an empty span going back to the page
+/// heap): 156,648 states, about 11 s in release builds. CI runs it with
+/// `--ignored`.
+#[test]
+#[ignore = "slow in debug builds; run with --release -- --ignored"]
+fn every_new_state_up_to_five_calls_refines_spec() {
+    assert!(explore(5) > 150_000);
+}
+
+/// The spec lets any call fail; this is the other direction for a fresh
+/// heap: the whole heap as one block, and as blocks of each small class.
+#[test]
+fn fresh_heap_hands_out_all_its_memory() {
+    let whole = Layout::from_size_align(HEAP_PAGES * PAGE, PAGE).unwrap();
+    let s = Small::new();
+    let p = s.heap.allocate(whole).expect("whole heap as one run");
+    // SAFETY: just allocated with `whole`.
+    unsafe { s.heap.deallocate(p.cast(), whole) };
+    for size in [16, 32] {
+        let s = Small::new();
+        let l = Layout::from_size_align(size, 1).unwrap();
+        for _ in 0..HEAP_PAGES * PAGE / size {
+            s.heap.allocate(l).expect("every slot of the heap");
+        }
+    }
 }

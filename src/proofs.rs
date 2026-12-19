@@ -8,9 +8,9 @@
 //!
 //! The page table itself (nested `Vec`s) is too much for Kani: even a
 //! four-page heap runs the model checker out of memory. Operation sequences
-//! on it are checked by `src/refine.rs` instead: every sequence up to a depth
-//! on a small heap (exhaustively), and long random sequences on real heaps,
-//! against the spec, with all contracts and invariants on.
+//! on it are checked by `src/refine.rs` instead: every sequence that reaches
+//! a new state on a small heap, up to a depth, and long random sequences on
+//! real heaps, against the spec, with all contracts and invariants on.
 
 use crate::pages::{last_word_padding, pages_for, size_class, slot_at, whole_pages};
 use core::alloc::Layout;

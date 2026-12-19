@@ -1,0 +1,38 @@
+name: Kani
+
+# The proofs cover the page bookkeeping's arithmetic, and installing Kani
+# downloads about 1 GB, so run only when that code changes.
+on:
+  pull_request:
+    paths:
+      - src/pages.rs
+      - src/proofs.rs
+      - src/contract.rs
+      - .github/workflows/kani.yml
+  push:
+    branches: [main]
+    paths:
+      - src/pages.rs
+      - src/proofs.rs
+      - src/contract.rs
+      - .github/workflows/kani.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install Kani
+        run: cargo install --locked kani-verifier@0.68.0 && cargo kani setup
+      - name: Check the proofs in src/proofs.rs
+        run: cargo kani

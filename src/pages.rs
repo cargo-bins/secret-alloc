@@ -395,13 +395,23 @@ impl Pages {
     /// - unused span ids are distinct, and `free_spans` has room for every
     ///   span id, so freeing never allocates.
     pub(crate) fn invariant(&self) -> Result<(), &'static str> {
-        let used_spans = self.areas_invariant()?;
-        self.spans_invariant()?;
-        self.lists_invariant(used_spans)
+        // Which span ids are free (each at most once).
+        let mut free = vec![false; self.spans.len()];
+        for &sid in &self.free_spans {
+            let f = free
+                .get_mut(sid as usize)
+                .ok_or("free span id out of range")?;
+            if core::mem::replace(f, true) {
+                return Err("span id freed twice");
+            }
+        }
+        let used_spans = self.areas_invariant(&free)?;
+        self.spans_invariant(&free)?;
+        self.lists_invariant(&free, used_spans)
     }
 
     /// Areas and their pages; returns how many pages are spans.
-    fn areas_invariant(&self) -> Result<usize, &'static str> {
+    fn areas_invariant(&self, free: &[bool]) -> Result<usize, &'static str> {
         let page = self.page;
         let mut used_spans = 0;
         for (i, a) in self.areas.iter().enumerate() {
@@ -427,9 +437,7 @@ impl Pages {
                     Page::Head(n) => tails = n - 1,
                     Page::Small(sid) => {
                         let s = self.spans.get(sid as usize).ok_or("no such span")?;
-                        if (s.area as usize, s.page as usize) != (i, j)
-                            || self.free_spans.contains(&sid)
-                        {
+                        if (s.area as usize, s.page as usize) != (i, j) || free[sid as usize] {
                             return Err("span does not point back at its page");
                         }
                         used_spans += 1;
@@ -443,10 +451,10 @@ impl Pages {
         Ok(used_spans)
     }
 
-    fn spans_invariant(&self) -> Result<(), &'static str> {
+    fn spans_invariant(&self, free: &[bool]) -> Result<(), &'static str> {
         let page = self.page;
         for (sid, s) in self.spans.iter().enumerate() {
-            if self.free_spans.contains(&(sid as u32)) {
+            if free[sid] {
                 continue;
             }
             let at = self
@@ -478,7 +486,7 @@ impl Pages {
     /// Each class's list: well linked, and exactly its spans with a free slot.
     /// Span ids are each in use (`used_spans`) or free, and freeing never
     /// allocates.
-    fn lists_invariant(&self, used_spans: usize) -> Result<(), &'static str> {
+    fn lists_invariant(&self, free: &[bool], used_spans: usize) -> Result<(), &'static str> {
         let page = self.page;
         let mut listed = 0;
         for (class, &head) in self.partial.iter().enumerate() {
@@ -488,7 +496,7 @@ impl Pages {
                 if s.prev != prev
                     || (s.shift - MIN_SHIFT) as usize != class
                     || s.used >= s.slots(page)
-                    || self.free_spans.contains(&sid)
+                    || free[sid as usize]
                 {
                     return Err("free-slot list broken");
                 }
@@ -503,7 +511,7 @@ impl Pages {
             .spans
             .iter()
             .enumerate()
-            .filter(|(i, s)| !self.free_spans.contains(&(*i as u32)) && s.used < s.slots(page))
+            .filter(|(i, s)| !free[*i] && s.used < s.slots(page))
             .count();
         if listed != open {
             return Err("a span with a free slot is not listed");
@@ -522,6 +530,40 @@ impl Pages {
         self.areas
             .iter()
             .map(|a| (a.base.addr().get(), a.pages.len() * self.page))
+    }
+
+    /// For the exhaustive check: everything that decides what the bookkeeping
+    /// does next, with addresses relative to the first area. Two states with
+    /// the same key behave the same from then on.
+    #[cfg(test)]
+    pub(crate) fn state_key(&self) -> Vec<u64> {
+        let base = self.areas.first().map_or(0, |a| a.base.addr().get());
+        let mut k = Vec::new();
+        for a in &self.areas {
+            k.push((a.base.addr().get() - base) as u64);
+            k.extend(a.pages.iter().map(|p| match *p {
+                Page::Free => 0,
+                Page::Tail => 1,
+                Page::Head(n) => 2 | (n as u64) << 8,
+                Page::Small(sid) => 3 | (sid as u64) << 8,
+            }));
+        }
+        k.push(u64::MAX);
+        for s in &self.spans {
+            k.extend([s.area, s.page, s.shift, s.used, s.prev, s.next].map(u64::from));
+            k.extend(&s.bits);
+        }
+        k.push(u64::MAX);
+        k.extend(self.free_spans.iter().map(|&s| u64::from(s)));
+        k.push(u64::MAX);
+        k.extend(self.partial.iter().map(|&s| u64::from(s)));
+        k.extend(
+            self.tail
+                .map(|(t, l)| [(t.addr().get() - base) as u64, l as u64])
+                .into_iter()
+                .flatten(),
+        );
+        k
     }
 
     /// For the refinement checks: start and usable length of each live block.

@@ -194,6 +194,12 @@ impl Inner {
         Ok(())
     }
 
+    /// For the exhaustive check: the bookkeeping's whole state.
+    #[cfg(test)]
+    pub(crate) fn state_key(&self) -> Vec<u64> {
+        self.pages.state_key()
+    }
+
     /// For the refinement checks: the heap as the spec sees it.
     #[cfg(test)]
     pub(crate) fn view(&self) -> crate::spec::View {
@@ -391,23 +397,21 @@ impl Inner {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<u8>, AllocError> {
-        if self.pages.live(ptr).is_none() {
-            return Err(AllocError);
-        }
-        if ptr.addr().get().is_multiple_of(new.align()) {
-            for attempt in 0..2 {
-                // Adding memory changes the bookkeeping, so the proof that the
-                // block is live is taken again each time.
-                let Some(block) = self.pages.live(ptr) else {
-                    break;
-                };
-                match block.grow_in_place(new) {
-                    // The added bytes were free, so they are zero.
-                    Ok(()) => return Ok(ptr),
-                    Err(Fail::NeedMemory(n))
-                        if attempt == 0 && self.add_memory(src, n, true).is_ok() => {}
-                    Err(_) => break,
-                }
+        for attempt in 0..2 {
+            // Adding memory changes the bookkeeping, so the proof that the
+            // block is live is taken again after it (it still is).
+            let Some(block) = self.pages.live(ptr) else {
+                return Err(AllocError);
+            };
+            if !ptr.addr().get().is_multiple_of(new.align()) {
+                break;
+            }
+            match block.grow_in_place(new) {
+                // The added bytes were free, so they are zero.
+                Ok(()) => return Ok(ptr),
+                Err(Fail::NeedMemory(n))
+                    if attempt == 0 && self.add_memory(src, n, true).is_ok() => {}
+                Err(_) => break,
             }
         }
         self.moved(src, ptr, old, new, old.size())

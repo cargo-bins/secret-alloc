@@ -25,16 +25,25 @@ part: no freed, shrunk-off or moved-from byte keeps a secret.
 heap is replayed on the spec with the address the heap chose, and the
 relation must hold after every step. It runs
 
-- every sequence of up to four calls on a four-page heap, over 36 layouts
+- from an empty four-page heap, every sequence of calls over 36 layouts
   (sizes around each class and page boundary, alignments up to twice the
-  page). States that differ only in contents are explored once: about
-  26,000 of them, in a few seconds;
+  page) that reaches a new state: up to four calls in `cargo test` (29,525
+  states, a few seconds), up to five in CI's release run of the ignored
+  tests (156,648 states, about 11 s). A state is the live blocks with their
+  lengths plus the bookkeeping's whole internal state (page map, spans,
+  free lists); states that differ only in contents are explored once;
 - long random sequences on a fixed buffer (three page sizes), on a heap over
   `Global` (many chunks), and on a heap over `sys::Plain` (chunks that grow
   in place, then new chunks).
 
-The clients write non-zero bytes into every block they get, so a byte that
-survives a free is always caught.
+The clients write non-zero bytes into every block they get, including the
+bytes a grow adds, so a byte that survives a free is always caught.
+
+The spec lets any call fail, so refinement alone says nothing about running
+out of memory too early. Two checks cover that direction: a fresh heap hands
+out all its memory (as one block, and as blocks of each small class), and
+in the exhaustive check, an empty heap always has room for any block of up
+to a page.
 
 ## 2. Design by contract
 
@@ -44,12 +53,14 @@ survives a free is always caught.
 - `ensures!(cond, "what")`: a postcondition, the callee's promise;
 - `invariant!(x)`: `x.invariant()` holds.
 
-Pre- and postconditions are checked in debug builds. Invariants walk all the
-bookkeeping, so they are only checked in this crate's tests, after every heap
-operation. Release builds check nothing. Under Miri, the invariants and the
-byte-by-byte "this memory is zero" checks are skipped (they made the Miri run
-take hours, and the ordinary test run checks them), and the refinement tests
-run only a few dozen steps. A broken contract panics in tests
+Cheap pre- and postconditions are checked in debug builds. The ones that
+scan memory ("this memory is zero") and the invariants, which walk all the
+bookkeeping, are only checked in this crate's tests, after every heap
+operation: dependencies build unoptimised in debug builds, and a 64 MiB
+allocation took 302 ms instead of 0.4 ms with the scans on. Release builds
+check nothing. Under Miri the invariants are skipped, the memory scans only
+look at the first 256 bytes, and the refinement tests run a few dozen steps:
+otherwise the Miri run takes hours. A broken contract panics in tests
 and under Kani, and aborts in other debug builds (allocator methods must not
 unwind).
 
@@ -83,10 +94,14 @@ author checks each one.
   aligned, and apart (`size_class`, `whole_pages`, `slot_at`,
   `last_word_padding`, `pages_for`). Each harness proves, for every input that
   meets the helper's `requires!`, that it meets its `ensures!` and never
-  overflows or panics. CI runs them (`cargo kani`), in about a minute.
-  Writing them found one real edge: the old page-boundary rounding
-  overflowed for memory in the last page of the address space; it now uses
-  `start.wrapping_neg() & (page - 1)`.
+  overflows or panics. The proofs that matter most are `whole_pages` and
+  `pages_for`; those of `slot_at`, `last_word_padding` and `size_class`
+  mostly restate the code, and are there to catch a later edit that breaks
+  it. CI runs them (`cargo kani`, about 20 s once Kani is installed) when
+  that code changes. Writing them found one edge: the old page-boundary
+  rounding overflowed for memory in the last page of the address space. No
+  mainstream OS gives user space that page, but it now uses
+  `start.wrapping_neg() & (page - 1)` anyway.
 
 ## What is not covered
 
@@ -95,7 +110,10 @@ author checks each one.
   enumeration (bounded) and random testing, not proved.
 - The `sys` layer (mappings, `mlock`, `memfd_secret`), `fork` handling and
   threads are covered by the existing tests only.
-- Release builds do not check contracts.
+- Release builds do not check contracts, and users' debug builds only check
+  the cheap ones.
+- Running out of memory too early is only checked from an empty heap (see
+  above), not after arbitrary sequences.
 
 ## Running it
 
