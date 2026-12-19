@@ -158,9 +158,25 @@ fn refines<A: Source>(heap: &SizeClass<A>, seed: u64, steps: usize) {
         unsafe { heap.deallocate(p, l) };
         run.spec.deallocate(p.addr().get(), l).unwrap();
     }
-    // Nothing live: every managed byte must be zero.
+    // Nothing live: every managed byte must be zero, and no page lost.
     run.check();
+    check_nothing_lost(heap);
     assert_eq!(heap.stats().foreign_frees, 0);
+}
+
+/// With nothing live, every page is free except at most one kept span per
+/// size class: a span that empties out (beyond that one) or a freed run
+/// that is not given back would be a leak the spec cannot see.
+fn check_nothing_lost<A: Source>(heap: &SizeClass<A>) {
+    let page = heap.lock().block_page_size();
+    let classes = (page / 2).trailing_zeros() as usize - 3;
+    let s = heap.stats();
+    assert_eq!((s.small_blocks, s.runs), (0, 0), "nothing is live");
+    assert!(
+        s.span_pages <= classes,
+        "{} empty spans kept for {classes} size classes",
+        s.span_pages
+    );
 }
 
 /// Under Miri, a few steps: enough to run every path with its unsafe code
@@ -236,26 +252,39 @@ fn small_layout(i: usize) -> Layout {
 /// Aligned to the largest alignment asked for, so every replay of a sequence
 /// sees the same layout.
 #[repr(align(128))]
-struct Buf([u8; HEAP_PAGES * PAGE]);
+struct Buf(
+    #[expect(dead_code, reason = "read through the heap's pointer")] [u8; HEAP_PAGES * PAGE],
+);
 
 /// A tiny heap, the spec, and the client's live blocks after a sequence of
 /// calls. Dropped heap first, then its buffer.
 struct Small {
     heap: SizeClass<crate::slice::NoSource>,
-    _buf: Box<Buf>,
+    _buf: OwnedBuf,
     spec: Spec,
     live: Vec<(NonNull<u8>, Layout)>,
 }
 
+/// Owns the heap's buffer through a raw pointer: moving a `Box` would retag
+/// it and invalidate the pointer the heap holds (Stacked Borrows).
+struct OwnedBuf(NonNull<Buf>);
+
+impl Drop for OwnedBuf {
+    fn drop(&mut self) {
+        // SAFETY: from Box::leak, dropped once, after the heap.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
 impl Small {
     fn new() -> Self {
-        let mut buf = Box::new(Buf([0; HEAP_PAGES * PAGE]));
-        let mem = NonNull::from(&mut buf.0[..]);
+        let buf = NonNull::from(Box::leak(Box::new(Buf([0; HEAP_PAGES * PAGE]))));
+        let mem = NonNull::slice_from_raw_parts(buf.cast::<u8>(), HEAP_PAGES * PAGE);
         // SAFETY: zeroed, owned by `Small`, dropped after the heap.
         let heap = unsafe { SizeClass::fixed(mem, PAGE) }.unwrap();
         Small {
             heap,
-            _buf: buf,
+            _buf: OwnedBuf(buf),
             spec: Spec::default(),
             live: Vec::new(),
         }
@@ -316,13 +345,14 @@ impl Small {
         }
     }
 
-    /// With nothing live, any block of up to a page must fit: at most one
-    /// page per size class is kept as a span, so a free page is left. (The
-    /// spec lets any call fail, so this is checked apart from it.)
+    /// With nothing live, no memory may be lost (see [`check_nothing_lost`]),
+    /// and any block of up to a page must fit. (The spec lets any call fail,
+    /// so this is checked apart from it.)
     fn check_progress(&self) {
         if !self.live.is_empty() {
             return;
         }
+        check_nothing_lost(&self.heap);
         for l in (0..SIZES.len() * ALIGNS.len()).map(small_layout) {
             if l.size() <= PAGE && l.align() <= PAGE {
                 let p = self.heap.allocate(l).expect("an empty heap has room");

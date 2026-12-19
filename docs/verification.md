@@ -28,7 +28,7 @@ relation must hold after every step. It runs
 - from an empty four-page heap, every sequence of calls over 36 layouts
   (sizes around each class and page boundary, alignments up to twice the
   page) that reaches a new state: up to four calls in `cargo test` (29,525
-  states, a few seconds), up to five in CI's release run of the ignored
+  states, about 9 s in debug builds), up to five in CI's release run of the ignored
   tests (156,648 states, about 11 s). A state is the live blocks with their
   lengths plus the bookkeeping's whole internal state (page map, spans,
   free lists); states that differ only in contents are explored once;
@@ -40,10 +40,12 @@ The clients write non-zero bytes into every block they get, including the
 bytes a grow adds, so a byte that survives a free is always caught.
 
 The spec lets any call fail, so refinement alone says nothing about running
-out of memory too early. Two checks cover that direction: a fresh heap hands
-out all its memory (as one block, and as blocks of each small class), and
-in the exhaustive check, an empty heap always has room for any block of up
-to a page.
+out of memory too early or losing memory. Three checks cover that direction:
+a fresh heap hands out all its memory (as one block, and as blocks of each
+small class); whenever nothing is live (in the exhaustive check, and at the
+end of each random run) every page is free except at most one kept span per
+size class; and in the exhaustive check an empty heap has room for any
+block of up to a page.
 
 ## 2. Design by contract
 
@@ -53,7 +55,8 @@ to a page.
 - `ensures!(cond, "what")`: a postcondition, the callee's promise;
 - `invariant!(x)`: `x.invariant()` holds.
 
-Cheap pre- and postconditions are checked in debug builds. The ones that
+Cheap pre- and postconditions are checked in debug builds and in this
+crate's tests (also the release-mode ones). The ones that
 scan memory ("this memory is zero") and the invariants, which walk all the
 bookkeeping, are only checked in this crate's tests, after every heap
 operation: dependencies build unoptimised in debug builds, and a 64 MiB

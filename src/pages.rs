@@ -551,6 +551,7 @@ impl Pages {
         k.push(u64::MAX);
         for s in &self.spans {
             k.extend([s.area, s.page, s.shift, s.used, s.prev, s.next].map(u64::from));
+            k.push(s.bits.len() as u64);
             k.extend(&s.bits);
         }
         k.push(u64::MAX);

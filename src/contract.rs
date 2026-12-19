@@ -5,9 +5,10 @@
 //! - [`invariant!`]: a type's invariant (its `invariant()` method returns
 //!   `Err(what)` when broken), checked after every operation.
 //!
-//! Pre- and postconditions are checked in debug builds, except the ones that
-//! scan memory ([`is_zero`]); those and the invariants, which walk all
-//! bookkeeping, only in this crate's tests. Release builds check nothing,
+//! Pre- and postconditions are checked in debug builds and in this crate's
+//! tests, except the ones that scan memory ([`is_zero`]); those and the
+//! invariants, which walk all bookkeeping, only in this crate's tests.
+//! Other release builds check nothing,
 //! so a contract must never be the only thing that keeps memory safe: that is
 //! carried by types ([`crate::pages::Live`]) or proved (`src/proofs.rs`).
 //! Under Kani every contract the proofs reach is a proof obligation.
@@ -71,7 +72,8 @@ macro_rules! invariant {
 
 macro_rules! check {
     ($kind:literal, $cond:expr, $what:expr) => {
-        if cfg!(debug_assertions) && !$cond {
+        // Tests check them in release builds too (the slow refinement runs).
+        if cfg!(any(debug_assertions, test)) && !$cond {
             $crate::contract::violated($kind, $what);
         }
     };
