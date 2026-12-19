@@ -48,6 +48,9 @@
 //! their regions, so a process that used `memfd_secret` blocks hibernation
 //! until it exits.
 
+// Kani's pinned nightly predates the 1.100 stabilisation of `Allocator`.
+#![cfg_attr(kani, feature(allocator_api))]
+
 use core::alloc::{AllocError, Allocator, Layout};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -55,10 +58,17 @@ use std::collections::TryReserveError;
 use std::sync::OnceLock;
 
 mod backing;
+mod contract;
 mod fork;
 mod heap;
 mod pages;
+#[cfg(kani)]
+mod proofs;
+#[cfg(test)]
+mod refine;
 mod slice;
+#[cfg(test)]
+mod spec;
 pub mod sys;
 #[cfg(test)]
 mod tests;
@@ -124,7 +134,7 @@ pub struct SizeClassConfig {
     /// Address space to keep for each chunk to grow into in place (default
     /// 1 GiB on 64-bit targets, 16 MiB elsewhere), for sources that can.
     pub region_bytes: Option<usize>,
-    /// Page size of the heap's bookkeeping (a power of two, at least 64;
+    /// Page size of the heap's bookkeeping (a power of two, 64 bytes to 1 GiB;
     /// default: the OS page size). Small blocks share a page; larger ones are
     /// runs of whole pages.
     pub page_bytes: Option<usize>,

@@ -18,3 +18,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Syst
 [dev-dependencies]
 allocator-api2 = "0.4"
 talc = "5"
+
+[lints.rust]
+# Kani (the model checker that checks src/proofs.rs) sets cfg(kani).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

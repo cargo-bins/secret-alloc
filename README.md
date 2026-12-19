@@ -15,6 +15,8 @@ Every freed byte is zeroed, including the old block when a `Vec` grows and moves
 
 Needs Rust 1.100 (stable `Allocator` trait).
 
+The heap is checked against a small spec (refinement), with contracts on its bookkeeping and Kani proofs of its arithmetic: see [docs/verification.md](docs/verification.md).
+
 Notes:
 
 - A live `memfd_secret` mapping blocks hibernation, and pools keep their regions, so a process that used `memfd_secret` blocks hibernation until it exits.

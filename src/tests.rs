@@ -241,6 +241,9 @@ fn double_free_is_counted_not_fatal() {
 #[test]
 fn stress_threads_keep_invariant() {
     let pool = plain();
+    // Thousands of pages: walking them on every operation takes ~10 s. The
+    // refinement tests check the invariant; this one checks threads.
+    pool.lock().skip_invariant = true;
     let threads = if cfg!(miri) { 2 } else { 8 };
     let iters = if cfg!(miri) { 60 } else { 3000 };
     std::thread::scope(|s| {

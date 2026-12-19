@@ -4,6 +4,7 @@
 //! the heap does all zeroing.
 
 use crate::PoolStats;
+use crate::contract::{ensures, is_zero, requires};
 use core::alloc::Layout;
 use core::ptr::NonNull;
 
@@ -62,6 +63,89 @@ impl Span {
     }
 }
 
+/// The size class (as a shift) of a small block: the smallest power of two,
+/// at least 16, that holds `layout`'s size and alignment.
+///
+/// The contracts of these arithmetic helpers are proved for every input by
+/// the Kani harnesses in `src/proofs.rs`, and checked in debug builds.
+pub(crate) fn size_class(layout: Layout) -> u32 {
+    requires!(layout.size() != 0 && layout.size().max(layout.align()) <= 1 << 30);
+    let need = layout.size().max(layout.align());
+    let shift = need.next_power_of_two().trailing_zeros().max(MIN_SHIFT);
+    ensures!(
+        1 << shift >= layout.size() && (1usize << shift).is_multiple_of(layout.align()),
+        "the slot holds the block and is aligned for it"
+    );
+    ensures!(
+        shift == MIN_SHIFT || 1 << (shift - 1) < need,
+        "no smaller class would do"
+    );
+    shift
+}
+
+/// Whole pages of `page` bytes in the `len` bytes at `start`: how many bytes
+/// to skip to the first page boundary, and how many pages follow.
+pub(crate) fn whole_pages(start: usize, len: usize, page: usize) -> (usize, usize) {
+    requires!(page.is_power_of_two());
+    requires!(
+        start.checked_add(len).is_some(),
+        "memory does not wrap around"
+    );
+    let skip = start.wrapping_neg() & (page - 1);
+    let n = len.saturating_sub(skip) / page;
+    ensures!(skip < page);
+    ensures!(
+        n == 0 || (start + skip).is_multiple_of(page) && skip + n * page <= len,
+        "the pages are aligned and inside the memory"
+    );
+    ensures!(
+        len.saturating_sub(skip) - n * page < page,
+        "as many pages as fit"
+    );
+    (skip, n)
+}
+
+/// The slot that starts at offset `off` of a span page with slots of
+/// `1 << shift` bytes; `None` if `off` is not the start of a slot.
+pub(crate) fn slot_at(off: usize, shift: u32) -> Option<usize> {
+    requires!(shift < usize::BITS);
+    let slot = off >> shift;
+    let r = (slot << shift == off).then_some(slot);
+    ensures!(
+        r.map_or(!off.is_multiple_of(1 << shift), |s| s << shift == off),
+        "exactly the slot starts decode, each to its own slot"
+    );
+    r
+}
+
+/// Bits set in the last bitmap word of a span with `slots` slots: those past
+/// the last slot, so a full word means a full span.
+pub(crate) fn last_word_padding(slots: usize) -> u64 {
+    requires!(slots != 0);
+    let r = match slots % 64 {
+        0 => 0,
+        r => !0 << r,
+    };
+    // Bit `b` of the last word is slot `(slots - 1) / 64 * 64 + b`.
+    ensures!(
+        (0..64).all(|b| (r >> b & 1 != 0) == ((slots - 1) / 64 * 64 + b >= slots)),
+        "exactly the bits past the last slot are set"
+    );
+    r
+}
+
+/// Pages of `page` bytes needed for `size` bytes.
+pub(crate) fn pages_for(size: usize, page: usize) -> usize {
+    // Layout sizes are at most isize::MAX, so rounding up cannot overflow.
+    requires!(size != 0 && size <= isize::MAX as usize && page <= 1 << 30);
+    let n = size.div_ceil(page);
+    ensures!(
+        n >= 1 && (n - 1) * page < size && size <= n * page,
+        "enough pages, and not one more"
+    );
+    n
+}
+
 /// Where a live block sits.
 #[derive(Clone, Copy)]
 enum Loc {
@@ -81,6 +165,17 @@ struct Block {
     area: usize,
     page_in_area: usize,
     loc: Loc,
+}
+
+/// Proof that `ptr` is the start of a live block of these [`Pages`], from
+/// [`Pages::live`]. It holds the bookkeeping's `&mut`, so nothing can free,
+/// move or resize the block while the proof exists, and it is used up by the
+/// operation it enables. The operations on a live block take it instead of an
+/// `unsafe` "`ptr` is live" precondition: the type checker checks the proof.
+pub(crate) struct Live<'a> {
+    pages: &'a mut Pages,
+    ptr: NonNull<u8>,
+    b: Block,
 }
 
 /// A first-fit page heap over contiguous areas, plus power-of-two size classes
@@ -105,11 +200,14 @@ pub(crate) struct Pages {
 unsafe impl Send for Pages {}
 
 impl Pages {
-    /// Pages of `page` bytes (a power of two, at least 64), e.g. smaller ones
+    /// Pages of `page` bytes (a power of two, 64 bytes to 1 GiB), e.g. smaller ones
     /// for a small [`SliceAlloc`](crate::SliceAlloc) buffer. Pages larger than
     /// the OS page work too: memory is used from the first `page` boundary on.
     pub(crate) fn with_page_size(page: usize) -> Self {
-        assert!(page.is_power_of_two() && page >= 64, "bad page size");
+        assert!(
+            page.is_power_of_two() && (64..=1 << 30).contains(&page),
+            "bad page size"
+        );
         let classes = (page / 2).trailing_zeros().saturating_sub(MIN_SHIFT) as usize + 1;
         Pages {
             page,
@@ -120,6 +218,11 @@ impl Pages {
             free_spans: Vec::new(),
             partial: vec![NONE; classes],
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_size(&self) -> usize {
+        self.page
     }
 
     fn at(&self, area: usize, page: usize) -> NonNull<u8> {
@@ -206,8 +309,8 @@ impl Pages {
         bits.try_reserve_exact(slots.div_ceil(64))
             .map_err(|_| Fail::No)?;
         bits.resize(slots.div_ceil(64), 0u64);
-        if !slots.is_multiple_of(64) {
-            *bits.last_mut().unwrap_or(&mut 0) = !0 << (slots % 64);
+        if let Some(last) = bits.last_mut() {
+            *last = last_word_padding(slots);
         }
         self.spans.try_reserve(1).map_err(|_| Fail::No)?;
         // Room for every span id, so freeing a span never reallocates.
@@ -251,9 +354,8 @@ impl Pages {
         let loc = match a.pages[page] {
             Page::Small(sid) => {
                 let span = &self.spans[sid as usize];
-                let slot = (off % self.page) >> span.shift;
-                let live = span.bits[slot / 64] & (1 << (slot % 64)) != 0;
-                if !live || off % self.page != slot << span.shift {
+                let slot = slot_at(off % self.page, span.shift)?;
+                if span.bits[slot / 64] & (1 << (slot % 64)) == 0 {
                     return None;
                 }
                 Loc::Small {
@@ -272,6 +374,178 @@ impl Pages {
             page_in_area: page,
             loc,
         })
+    }
+
+    /// Usable bytes of a live block: its slot or its run.
+    fn capacity(&self, b: Block) -> usize {
+        match b.loc {
+            Loc::Small { span, .. } => 1 << self.spans[span as usize].shift,
+            Loc::Run { pages, .. } => pages * self.page,
+        }
+    }
+
+    /// The bookkeeping's invariant, checked after every heap operation in
+    /// tests (see [`crate::contract`]):
+    /// - areas are page aligned, non-empty and disjoint;
+    /// - each area's pages are free pages, single-page spans that point back
+    ///   at their page, and runs (a `Head(n)` and `n - 1` `Tail`s) that end
+    ///   inside the area;
+    /// - every span in use has a consistent bitmap and count, and is in its
+    ///   class's free-slot list exactly when it has a free slot;
+    /// - unused span ids are distinct, and `free_spans` has room for every
+    ///   span id, so freeing never allocates.
+    pub(crate) fn invariant(&self) -> Result<(), &'static str> {
+        let used_spans = self.areas_invariant()?;
+        self.spans_invariant()?;
+        self.lists_invariant(used_spans)
+    }
+
+    /// Areas and their pages; returns how many pages are spans.
+    fn areas_invariant(&self) -> Result<usize, &'static str> {
+        let page = self.page;
+        let mut used_spans = 0;
+        for (i, a) in self.areas.iter().enumerate() {
+            let base = a.base.addr().get();
+            if !base.is_multiple_of(page) || a.pages.is_empty() {
+                return Err("area not page aligned, or empty");
+            }
+            if self.areas[..i]
+                .iter()
+                .any(|o| base < o.end(page) && o.base.addr().get() < a.end(page))
+            {
+                return Err("areas overlap");
+            }
+            // One pass: `tails` counts the run pages still to come.
+            let mut tails = 0;
+            for (j, p) in a.pages.iter().enumerate() {
+                match *p {
+                    Page::Tail if tails > 0 => tails -= 1,
+                    Page::Tail => return Err("tail page outside a run"),
+                    _ if tails > 0 => return Err("run pages are not tails"),
+                    Page::Free => {}
+                    Page::Head(0) => return Err("empty run"),
+                    Page::Head(n) => tails = n - 1,
+                    Page::Small(sid) => {
+                        let s = self.spans.get(sid as usize).ok_or("no such span")?;
+                        if (s.area as usize, s.page as usize) != (i, j)
+                            || self.free_spans.contains(&sid)
+                        {
+                            return Err("span does not point back at its page");
+                        }
+                        used_spans += 1;
+                    }
+                }
+            }
+            if tails > 0 {
+                return Err("run ends past its area");
+            }
+        }
+        Ok(used_spans)
+    }
+
+    fn spans_invariant(&self) -> Result<(), &'static str> {
+        let page = self.page;
+        for (sid, s) in self.spans.iter().enumerate() {
+            if self.free_spans.contains(&(sid as u32)) {
+                continue;
+            }
+            let at = self
+                .areas
+                .get(s.area as usize)
+                .and_then(|a| a.pages.get(s.page as usize));
+            if at != Some(&Page::Small(sid as u32)) {
+                return Err("span in use is not on its page");
+            }
+            if s.shift < MIN_SHIFT || 1 << s.shift > page / 2 {
+                return Err("span size class out of range");
+            }
+            let slots = s.slots(page) as usize;
+            if s.bits.len() != slots.div_ceil(64) {
+                return Err("span bitmap has the wrong length");
+            }
+            let (pad, mask) = (s.bits.len() * 64 - slots, last_word_padding(slots));
+            if s.bits[s.bits.len() - 1] & mask != mask {
+                return Err("span bitmap padding not set");
+            }
+            let set: u32 = s.bits.iter().map(|w| w.count_ones()).sum();
+            if (set as usize).checked_sub(pad) != Some(s.used as usize) {
+                return Err("span count differs from its bitmap");
+            }
+        }
+        Ok(())
+    }
+
+    /// Each class's list: well linked, and exactly its spans with a free slot.
+    /// Span ids are each in use (`used_spans`) or free, and freeing never
+    /// allocates.
+    fn lists_invariant(&self, used_spans: usize) -> Result<(), &'static str> {
+        let page = self.page;
+        let mut listed = 0;
+        for (class, &head) in self.partial.iter().enumerate() {
+            let (mut prev, mut sid) = (NONE, head);
+            while sid != NONE {
+                let s = self.spans.get(sid as usize).ok_or("list names no span")?;
+                if s.prev != prev
+                    || (s.shift - MIN_SHIFT) as usize != class
+                    || s.used >= s.slots(page)
+                    || self.free_spans.contains(&sid)
+                {
+                    return Err("free-slot list broken");
+                }
+                listed += 1;
+                if listed > self.spans.len() {
+                    return Err("free-slot list has a cycle");
+                }
+                (prev, sid) = (sid, s.next);
+            }
+        }
+        let open = self
+            .spans
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| !self.free_spans.contains(&(*i as u32)) && s.used < s.slots(page))
+            .count();
+        if listed != open {
+            return Err("a span with a free slot is not listed");
+        }
+        if used_spans + self.free_spans.len() != self.spans.len() {
+            return Err("span ids neither in use nor free");
+        }
+        if self.free_spans.capacity() < self.spans.len() {
+            return Err("freeing a span could allocate");
+        }
+        Ok(())
+    }
+
+    /// Start and length of each area (all managed memory).
+    pub(crate) fn areas(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.areas
+            .iter()
+            .map(|a| (a.base.addr().get(), a.pages.len() * self.page))
+    }
+
+    /// For the refinement checks: start and usable length of each live block.
+    #[cfg(test)]
+    pub(crate) fn live_blocks(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (a, area) in self.areas.iter().enumerate() {
+            for (i, p) in area.pages.iter().enumerate() {
+                let base = self.at(a, i).addr().get();
+                match *p {
+                    Page::Small(sid) => {
+                        let s = &self.spans[sid as usize];
+                        for slot in 0..s.slots(self.page) as usize {
+                            if s.bits[slot / 64] & (1 << (slot % 64)) != 0 {
+                                out.push((base + (slot << s.shift), 1 << s.shift));
+                            }
+                        }
+                    }
+                    Page::Head(n) => out.push((base, n as usize * self.page)),
+                    Page::Free | Page::Tail => {}
+                }
+            }
+        }
+        out
     }
 
     /// Test-only: with no live allocations, every managed byte must be zero.
@@ -301,7 +575,13 @@ impl Pages {
 }
 
 impl Pages {
+    /// Take `mem` (zeroed, and not managed yet) for blocks.
     pub(crate) fn add(&mut self, mem: NonNull<[u8]>) -> Result<(), Fail> {
+        // SAFETY: the caller hands the memory over; nobody else uses it.
+        requires!(
+            unsafe { is_zero(mem.cast(), mem.len()) },
+            "memory added to the heap is zero"
+        );
         // Use whole pages only. Bytes left at the end are kept for the next add
         // if it continues this one (the heap extending the region in place).
         let (mut ptr, mut len) = (mem.cast::<u8>(), mem.len());
@@ -314,8 +594,7 @@ impl Pages {
             _ => self.areas.last().is_some_and(|a| a.end(self.page) == start),
         };
         let start = ptr.addr().get();
-        let skip = start.next_multiple_of(self.page) - start;
-        let n = len.saturating_sub(skip) / self.page;
+        let (skip, n) = whole_pages(start, len, self.page);
         if n == 0 {
             if !continues {
                 return Err(Fail::No);
@@ -344,21 +623,44 @@ impl Pages {
         Ok(())
     }
 
-    pub(crate) fn is_live(&self, ptr: NonNull<u8>) -> bool {
-        self.block(ptr.addr().get()).is_some()
+    /// The proof that `ptr` starts a live block, if it does.
+    pub(crate) fn live(&mut self, ptr: NonNull<u8>) -> Option<Live<'_>> {
+        let b = self.block(ptr.addr().get())?;
+        Some(Live {
+            pages: self,
+            ptr,
+            b,
+        })
     }
 
     pub(crate) fn bytes_to_map(&self, bytes: usize) -> usize {
         bytes.saturating_add(self.slack)
     }
 
+    /// A new block for `layout` (size > 0), aligned, of at least its size,
+    /// disjoint from every live block (by the invariant).
     pub(crate) fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
-        let need = layout.size().max(layout.align());
-        if need <= self.page / 2 {
-            let shift = need.next_power_of_two().trailing_zeros().max(MIN_SHIFT);
-            self.alloc_small(shift)
+        requires!(layout.size() != 0);
+        let r = self.allocate_inner(layout);
+        if let Ok(p) = r {
+            ensures!(
+                p.addr().get().is_multiple_of(layout.align()),
+                "new block is aligned"
+            );
+            ensures!(
+                self.block(p.addr().get())
+                    .is_some_and(|b| self.capacity(b) >= layout.size()),
+                "new block is live and large enough"
+            );
+        }
+        r
+    }
+
+    fn allocate_inner(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
+        if layout.size().max(layout.align()) <= self.page / 2 {
+            self.alloc_small(size_class(layout))
         } else if layout.align() <= self.page {
-            let n = layout.size().div_ceil(self.page);
+            let n = pages_for(layout.size(), self.page);
             let (a, p) = self.alloc_pages(n)?;
             let pages = &mut self.areas[a].pages;
             pages[p] = Page::Head(n as u32);
@@ -369,10 +671,7 @@ impl Pages {
         }
     }
 
-    pub(crate) unsafe fn deallocate(&mut self, ptr: NonNull<u8>, _: Layout) {
-        let Some(b) = self.block(ptr.addr().get()) else {
-            return;
-        };
+    fn free(&mut self, b: Block) {
         match b.loc {
             Loc::Small { span: sid, slot } => {
                 let page = self.page;
@@ -402,13 +701,7 @@ impl Pages {
         }
     }
 
-    pub(crate) unsafe fn grow_in_place(
-        &mut self,
-        ptr: NonNull<u8>,
-        _: Layout,
-        new: Layout,
-    ) -> Result<(), Fail> {
-        let b = self.block(ptr.addr().get()).ok_or(Fail::No)?;
+    fn grow(&mut self, b: Block, new: Layout) -> Result<(), Fail> {
         if new.align() > self.page {
             return Err(Fail::No);
         }
@@ -423,7 +716,7 @@ impl Pages {
             }
             Loc::Run { page, pages } => {
                 // Extend into free pages right after it; those are zero.
-                let need = new.size().div_ceil(self.page);
+                let need = pages_for(new.size(), self.page);
                 let meta = &mut self.areas[b.area].pages;
                 let free_after = meta[page + pages..]
                     .iter()
@@ -444,15 +737,7 @@ impl Pages {
         }
     }
 
-    pub(crate) unsafe fn shrink_in_place(
-        &mut self,
-        ptr: NonNull<u8>,
-        _: Layout,
-        new: Layout,
-    ) -> bool {
-        let Some(b) = self.block(ptr.addr().get()) else {
-            return false;
-        };
+    fn shrink(&mut self, b: Block, new: Layout) -> bool {
         if new.align() > self.page {
             return false;
         }
@@ -461,7 +746,7 @@ impl Pages {
             Loc::Small { .. } => true,
             Loc::Run { page, pages } => {
                 // Trailing whole pages: the heap wipes them before it unlocks.
-                let keep = new.size().div_ceil(self.page);
+                let keep = pages_for(new.size(), self.page);
                 let meta = &mut self.areas[b.area].pages;
                 meta[page] = Page::Head(keep as u32);
                 meta[page + keep..page + pages].fill(Page::Free);
@@ -498,5 +783,54 @@ impl Pages {
                 }
             }
         }
+    }
+}
+
+impl Live<'_> {
+    /// Usable bytes from the start of the block.
+    pub(crate) fn capacity(&self) -> usize {
+        self.pages.capacity(self.b)
+    }
+
+    /// Free the block. Its memory must be zero again (the heap wipes it).
+    pub(crate) fn deallocate(self) {
+        let (pages, b, addr) = (self.pages, self.b, self.ptr.addr().get());
+        // SAFETY: a live block, which the heap does not use any more.
+        requires!(
+            unsafe { is_zero(self.ptr, pages.capacity(b)) },
+            "freed block is zero"
+        );
+        pages.free(b);
+        ensures!(pages.block(addr).is_none(), "freed block is not live");
+    }
+
+    /// Make the block at least `new.size()` bytes without moving it. The
+    /// added bytes were free, so they are zero.
+    pub(crate) fn grow_in_place(self, new: Layout) -> Result<(), Fail> {
+        let (pages, b, addr) = (self.pages, self.b, self.ptr.addr().get());
+        let r = pages.grow(b, new);
+        ensures!(
+            pages
+                .block(addr)
+                .is_some_and(|b| r.is_err() || pages.capacity(b) >= new.size()),
+            "grown block is live, at the same address, and large enough"
+        );
+        r
+    }
+
+    /// Make the block `new.size()` bytes (0 < size <= its capacity) without
+    /// moving it, if `new.align()` allows. Pages it no longer needs become
+    /// free: the heap must wipe them before anyone else can allocate.
+    pub(crate) fn shrink_in_place(self, new: Layout) -> bool {
+        requires!(new.size() != 0 && new.size() <= self.capacity());
+        let (pages, b, addr) = (self.pages, self.b, self.ptr.addr().get());
+        let r = pages.shrink(b, new);
+        ensures!(
+            pages
+                .block(addr)
+                .is_some_and(|b| pages.capacity(b) >= new.size()),
+            "shrunk block is live and keeps the new size"
+        );
+        r
     }
 }
