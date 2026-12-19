@@ -46,7 +46,10 @@ survives a free is always caught.
 
 Pre- and postconditions are checked in debug builds. Invariants walk all the
 bookkeeping, so they are only checked in this crate's tests, after every heap
-operation. Release builds check nothing. A broken contract panics in tests
+operation. Release builds check nothing. Under Miri, the invariants and the
+byte-by-byte "this memory is zero" checks are skipped (they made the Miri run
+take hours, and the ordinary test run checks them), and the refinement tests
+run only a few dozen steps. A broken contract panics in tests
 and under Kani, and aborts in other debug builds (allocator methods must not
 unwind).
 

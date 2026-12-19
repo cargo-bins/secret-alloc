@@ -84,6 +84,12 @@ pub(crate) use {check, ensures, invariant, requires};
 /// # Safety
 /// `len` readable bytes at `p` that nobody writes concurrently.
 pub(crate) unsafe fn is_zero(p: core::ptr::NonNull<u8>, len: usize) -> bool {
+    if cfg!(miri) {
+        // Scanning every chunk and block byte by byte makes the Miri run take
+        // hours. Miri looks for undefined behaviour; the ordinary test run
+        // checks these contracts.
+        return true;
+    }
     // SAFETY: caller's contract.
     unsafe { core::slice::from_raw_parts(p.as_ptr(), len) }
         .iter()
