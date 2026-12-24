@@ -87,3 +87,8 @@ mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性
 - `Source` 新增 `inherited_by_fork_children`（默认 true；`sys` 为 false）和 `wipes_on_deallocate`（`sys` 为 true）：`Global`/`System` 上的 `SizeClass` 在 fork 子进程里继续用原来的内存；`sys` 的块释放时已擦除，`SizeClass` 不再擦两遍。
 - `SizeClass::with_config` 改收 `SizeClassConfig`（`chunk_bytes`/`region_bytes`/`page_bytes`/`on_degrade`），`PoolConfig` 通过 `size_class` 字段内嵌它。
 - 文档写明：talc 这类把元数据放在内存里的分配器套在 `sys` 上时，fork 子进程第一次使用会出错（内存已被隔离）。
+
+### 懒初始化（2026-12-24）
+
+- `memfd_secret` 文件存在期间会阻止休眠。`Backend::init` 默认（`reserve_bytes == 0`）不再映射任何内存，池在第一次分配时才创建 memfd；只有设置了 `reserve_bytes` 才会预先映射。`init` 的返回值改为 `Option<BackingKind>`，未映射时为 `None`。
+- 新增集成测试 `tests/lazy_init.rs`（独立进程，池是新的）：`init` 之后没有 secretmem fd，第一次分配后才有。

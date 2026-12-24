@@ -44,9 +44,10 @@
 //! Do not register it as `#[global_allocator]`: `RLIMIT_MEMLOCK` is far too
 //! small for a whole process.
 //!
-//! A live `memfd_secret` mapping blocks hibernation, and heaps never return
-//! their regions, so a process that used `memfd_secret` blocks hibernation
-//! until it exits.
+//! A `memfd_secret` file blocks hibernation for as long as it exists. Pools
+//! create theirs lazily, on the first allocation (or in [`Backend::init`] if
+//! [`PoolConfig::reserve_bytes`] asks for it), but never return their regions,
+//! so a process that stored a secret blocks hibernation until it exits.
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::marker::PhantomData;
@@ -103,7 +104,9 @@ pub struct PoolConfig {
     /// Weakest backing the pool may use; allocations fail rather than go
     /// below it. `None` means the backend's default (`Mlocked` for [`Auto`]).
     pub min_backing: Option<BackingKind>,
-    /// Bytes mapped up front by [`Backend::init`] (at least one page).
+    /// Bytes mapped up front by [`Backend::init`]. The default, 0, maps
+    /// nothing until the first allocation, so a pool that is configured but
+    /// never used creates no `memfd_secret` file (which blocks hibernation).
     pub reserve_bytes: usize,
     /// Disable the `PROT_NONE` page before and after every chunk.
     pub no_guard_pages: bool,
@@ -199,9 +202,10 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
     /// `min_backing` when the config leaves it unset.
     const DEFAULT_MIN: BackingKind;
 
-    /// Configure this backend's pool and map its reserve. Must run before the
-    /// first allocation from it; returns the weakest backing in use.
-    fn init(cfg: PoolConfig) -> Result<BackingKind, InitError> {
+    /// Configure this backend's pool. Must run before the first allocation
+    /// from it. Maps memory only if `cfg.reserve_bytes` is not 0, and then
+    /// returns the weakest backing in use; otherwise returns `None`.
+    fn init(cfg: PoolConfig) -> Result<Option<BackingKind>, InitError> {
         let reserve = cfg.reserve_bytes;
         let mut created = false;
         let pool = new_pool::<Self>(|| {
@@ -218,10 +222,13 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
             if src.kinds.is_empty() {
                 return Err(InitError::NoBacking);
             }
-            p.reserve(src, reserve)
-                .ok()
-                .flatten()
-                .ok_or(InitError::Reserve)
+            if reserve == 0 {
+                return Ok(None);
+            }
+            match p.reserve(src, reserve) {
+                Ok(Some(kind)) => Ok(Some(kind)),
+                _ => Err(InitError::Reserve),
+            }
         })
     }
 
@@ -280,7 +287,7 @@ backends! {
 }
 
 /// Shorthand for `Auto::init`.
-pub fn init(cfg: PoolConfig) -> Result<BackingKind, InitError> {
+pub fn init(cfg: PoolConfig) -> Result<Option<BackingKind>, InitError> {
     Auto::init(cfg)
 }
 
