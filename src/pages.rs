@@ -83,10 +83,6 @@ struct Block {
     loc: Loc,
 }
 
-/// A first-fit page heap over contiguous areas, plus power-of-two size classes
-/// (16 bytes to half a page) carved out of single pages with a bitmap each.
-/// Multi-page blocks grow in place into free pages after them, including
-/// memory the heap adds by extending its newest chunk.
 /// Page sizes the bookkeeping supports (`Backend::init` checks this too, since
 /// a pool's heap is only built at its first allocation, where it must not
 /// panic).
@@ -94,6 +90,10 @@ pub(crate) fn valid_page_size(page: usize) -> bool {
     page.is_power_of_two() && page >= 64
 }
 
+/// A first-fit page heap over contiguous areas, plus power-of-two size classes
+/// (16 bytes to half a page) carved out of single pages with a bitmap each.
+/// Multi-page blocks grow in place into free pages after them, including
+/// memory the heap adds by extending its newest chunk.
 pub(crate) struct Pages {
     page: usize,
     /// How far a region start (OS page aligned) can be from a page boundary.
