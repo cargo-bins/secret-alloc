@@ -57,4 +57,22 @@ fn on_degrade_may_use_the_pool() {
     // Once per backing in the process, not once per heap.
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(Auto::stats().regions, 0);
+
+    // A fork child reports again.
+    let st = unsafe {
+        match libc::fork() {
+            0 => {
+                let v: SecretBytes = try_bytes_from(b"test pattern").unwrap();
+                drop(v);
+                libc::_exit(CALLS.load(Ordering::Relaxed) as i32)
+            }
+            pid => {
+                let mut st = 0;
+                assert_eq!(libc::waitpid(pid, &mut st, 0), pid);
+                st
+            }
+        }
+    };
+    assert!(libc::WIFEXITED(st), "child died: {st:#x}");
+    assert_eq!(libc::WEXITSTATUS(st), 2);
 }

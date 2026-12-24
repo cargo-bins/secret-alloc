@@ -515,6 +515,30 @@ fn third_party_strategy_over_a_sys_allocator() {
     assert_eq!(checked.frees.get(), 4);
 }
 
+/// Sizes near `isize::MAX` fail instead of panicking: rounding them up to a
+/// page makes a size `Layout` refuses.
+#[test]
+fn huge_requests_fail_without_panicking() {
+    assert!(
+        try_vec_with_capacity::<u8, _>(isize::MAX as usize, SecretAlloc::<Plain>::new()).is_err()
+    );
+    let heap = SizeClass::with_config(
+        sys::Plain,
+        SizeClassConfig {
+            chunk_bytes: Some(isize::MAX as usize),
+            ..Default::default()
+        },
+    );
+    assert!(heap.allocate(Layout::new::<u64>()).is_err());
+}
+
+#[test]
+fn backing_kind_all_is_in_declaration_order() {
+    for (i, k) in BackingKind::ALL.into_iter().enumerate() {
+        assert_eq!(k as usize, i);
+    }
+}
+
 /// `Reclaim` creates its allocator on the first allocation and drops it once
 /// it is idle, unless pinned. Zero-sized blocks and double frees do not keep
 /// it alive or drop it early.

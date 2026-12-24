@@ -8,7 +8,7 @@ Layers, bottom up:
 
 - `sys`: one page-granular allocator per OS mechanism (`memfd_secret`, `mlock`, `VirtualLock`, plain pages) and `sys::Best`, which picks the strongest that works.
 - Strategies are allocators over an underlying allocator. `SizeClass<A>` takes chunks from any `Source` `A` (default `sys::Best`), grows its newest chunk in place so memory stays contiguous, zeroes every freed block, and keeps in-place grow/shrink. Other allocators that take memory from a `sys` allocator (e.g. `talc` with `AllocatorSource`) plug in wrapped in `ZeroOnDealloc`.
-- Wrappers: `Reclaim<A>` (creates any allocator on first use and drops it, returning its memory, once its last block is freed), `SliceAlloc` (`SizeClass` layout over your own buffer) and `ZeroOnDealloc<A>` (zero-on-free for any allocator).
+- Wrappers: `Reclaim<A>` (creates an `Idle` allocator such as `SizeClass` on first use and drops it, returning its memory, once it has no live block), `SliceAlloc` (`SizeClass` layout over your own buffer) and `ZeroOnDealloc<A>` (zero-on-free for any allocator).
 - `SecretAlloc`: a zero-sized handle (like `Global`) to a process-wide `SizeClass` per backend.
 
 Every freed byte is zeroed, including the old block when a `Vec` grows and moves. Pages are excluded from core dumps where the OS allows and are not inherited by `fork` children.

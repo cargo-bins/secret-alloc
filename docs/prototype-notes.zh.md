@@ -96,7 +96,7 @@ mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性
 ### 分两层：基础分配器不释放，`Reclaim` 负责懒创建和归还（2026-12-24）
 
 - `SizeClass` 等基础分配器保持简单：不做懒初始化，拿到的内存一直留着。
-- 新增通用包装 `Reclaim<A, F = fn() -> A>`：第一次分配时用 `F` 创建 `A`，最后一个块释放后把 `A` drop 掉（内存还给系统，memfd_secret 文件随之关闭）。`pin` 创建并永久保留；`inspect` 查看当前的 `A`；`live` 是未释放块数。
+- 新增通用包装 `Reclaim<A, F = fn() -> A>`：第一次分配时用 `F` 创建 `A`，最后一个块释放后把 `A` drop 掉（内存还给系统，memfd_secret 文件随之关闭）。`pin` 创建并永久保留；`inspect` 查看当前的 `A`。（`live` 计数已在 review 后去掉，改用 `Idle`，见下。）
 - 全局池现在是 `Reclaim<SizeClass<Kinds>, Box<dyn Fn>>`：只在存有 secret 时阻止休眠。`reserve_bytes > 0` 时 `init` 会 `pin`，池一直保留内存。
 - fork：prepare 拿的是 `Reclaim` 的锁（所有对内部 heap 的访问都经过它），child 里对存在的 heap 调用 `reset_after_fork`。
 - 代价：每次调用多一把锁；反复分配、释放同一个块时，每次都要重新创建和销毁 heap（memfd_secret 的创建加映射）。

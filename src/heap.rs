@@ -91,9 +91,18 @@ fn slice(p: NonNull<u8>, len: usize) -> NonNull<[u8]> {
     NonNull::slice_from_raw_parts(p, len)
 }
 
-fn layout(len: usize, page: usize) -> Layout {
-    // Lengths are multiples of the page size, which is a power of two.
-    Layout::from_size_align(len, page).expect("chunk layout")
+/// Layout of a chunk of `len` bytes; `Err` if `len` is too large (it is a
+/// multiple of the page size, a power of two). Allocator methods must not
+/// panic, and safe code can ask for sizes near `isize::MAX`.
+fn layout(len: usize, page: usize) -> Result<Layout, AllocError> {
+    Layout::from_size_align(len, page).map_err(|_| AllocError)
+}
+
+/// Layout of a chunk we already hold, which was valid when we got it.
+fn held_layout(len: usize, page: usize) -> Layout {
+    // SAFETY: `page` is a power of two, and the source returned `len` bytes
+    // for a valid layout with this alignment, so `len` fits in `isize`.
+    unsafe { Layout::from_size_align_unchecked(len, page) }
 }
 
 impl Inner {
@@ -170,7 +179,12 @@ impl Inner {
         let add = if extend_only {
             exact
         } else {
-            exact.max(chunk.next_multiple_of(self.page))
+            // Too large to round up: let `layout` refuse it.
+            exact.max(
+                chunk
+                    .checked_next_multiple_of(self.page)
+                    .unwrap_or(usize::MAX),
+            )
         };
         if let Some(last) = self.chunks.last_mut() {
             let (base, old) = (last.mem.cast::<u8>(), last.mem.len());
@@ -180,10 +194,11 @@ impl Inner {
                 let Some(want) = old.checked_add(grow) else {
                     continue;
                 };
-                // SAFETY: a live block of `src` with this layout.
-                let r = unsafe {
-                    src.grow_in_place(base, layout(old, self.page), layout(want, self.page))
+                let Ok(new) = layout(want, self.page) else {
+                    continue;
                 };
+                // SAFETY: a live block of `src` with this layout.
+                let r = unsafe { src.grow_in_place(base, held_layout(old, self.page), new) };
                 if let Ok(len) = r {
                     last.mem = slice(base, len);
                     // SAFETY: the newly added part of the chunk.
@@ -216,12 +231,12 @@ impl Inner {
             .region_bytes
             .unwrap_or_else(default_region_bytes)
             .max(len);
-        let mem = src.allocate_growable(layout(len, self.page), reserve)?;
+        let mem = src.allocate_growable(layout(len, self.page)?, reserve)?;
         let base = mem.cast::<u8>();
         let give_back = || {
             // SAFETY: just allocated with this layout (the length it returned
             // fits), and still zero.
-            unsafe { src.deallocate(base, layout(mem.len(), self.page)) }
+            unsafe { src.deallocate(base, held_layout(mem.len(), self.page)) }
         };
         // After a fork whose fencing failed, a new chunk could land on
         // inherited addresses; stale frees would then hit live blocks.
@@ -422,7 +437,7 @@ impl<A: Source> Drop for SizeClass<A> {
                 // SAFETY: a live block of the source with this layout.
                 unsafe {
                     self.source
-                        .deallocate(c.mem.cast(), layout(c.mem.len(), inner.page))
+                        .deallocate(c.mem.cast(), held_layout(c.mem.len(), inner.page))
                 };
             }
         }

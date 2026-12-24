@@ -87,6 +87,13 @@ struct Block {
 /// (16 bytes to half a page) carved out of single pages with a bitmap each.
 /// Multi-page blocks grow in place into free pages after them, including
 /// memory the heap adds by extending its newest chunk.
+/// Page sizes the bookkeeping supports (`Backend::init` checks this too, since
+/// a pool's heap is only built at its first allocation, where it must not
+/// panic).
+pub(crate) fn valid_page_size(page: usize) -> bool {
+    page.is_power_of_two() && page >= 64
+}
+
 pub(crate) struct Pages {
     page: usize,
     /// How far a region start (OS page aligned) can be from a page boundary.
@@ -111,7 +118,7 @@ impl Pages {
     /// for a small [`SliceAlloc`](crate::SliceAlloc) buffer. Pages larger than
     /// the OS page work too: memory is used from the first `page` boundary on.
     pub(crate) fn with_page_size(page: usize) -> Self {
-        assert!(page.is_power_of_two() && page >= 64, "bad page size");
+        assert!(valid_page_size(page), "bad page size");
         let classes = (page / 2).trailing_zeros().saturating_sub(MIN_SHIFT) as usize + 1;
         Pages {
             page,
