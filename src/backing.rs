@@ -18,6 +18,13 @@ pub enum BackingKind {
 }
 
 impl BackingKind {
+    /// Every kind, in declaration order (`ALL[k as usize] == k`).
+    pub(crate) const ALL: [BackingKind; 3] = [
+        BackingKind::MemfdSecret,
+        BackingKind::Mlocked,
+        BackingKind::Plain,
+    ];
+
     pub fn is_weaker_than(self, other: BackingKind) -> bool {
         self > other
     }

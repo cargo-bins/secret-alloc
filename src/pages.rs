@@ -167,6 +167,13 @@ struct Block {
     loc: Loc,
 }
 
+/// Page sizes the bookkeeping supports (`Backend::init` checks this too, since
+/// a pool's heap is only built at its first allocation, where it must not
+/// panic).
+pub(crate) fn valid_page_size(page: usize) -> bool {
+    page.is_power_of_two() && (64..=1 << 30).contains(&page)
+}
+
 /// Proof that `ptr` is the start of a live block of these [`Pages`], from
 /// [`Pages::live`]. It holds the bookkeeping's `&mut`, so nothing can free,
 /// move or resize the block while the proof exists, and it is used up by the
@@ -206,10 +213,7 @@ impl Pages {
     /// for a small [`SliceAlloc`](crate::SliceAlloc) buffer. Pages larger than
     /// the OS page work too: memory is used from the first `page` boundary on.
     pub(crate) fn with_page_size(page: usize) -> Self {
-        assert!(
-            page.is_power_of_two() && (64..=1 << 30).contains(&page),
-            "bad page size"
-        );
+        assert!(valid_page_size(page), "bad page size");
         let classes = (page / 2).trailing_zeros().saturating_sub(MIN_SHIFT) as usize + 1;
         Pages {
             page,

@@ -10,6 +10,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// # Safety
 /// `is_idle` returning `true` means that no block this allocator handed out
 /// is live: dropping it then invalidates nothing a caller still uses.
+///
+/// Blocks a fork child lost (memory the child does not have) need not count
+/// as live. If they don't, a free or resize of such a block can later reach a
+/// newer allocator built by the same [`Reclaim`], or none: the allocator must
+/// then tolerate being handed a block it does not know (as `SizeClass` does,
+/// by ignoring it).
 pub unsafe trait Idle: Allocator {
     fn is_idle(&self) -> bool;
 }
@@ -140,8 +146,9 @@ impl<A: Idle, F: Fn() -> A> Reclaim<A, F> {
 }
 
 // SAFETY: blocks come from `A`, which is only dropped once it is idle, and
-// every call reaches the `A` that handed the block out. Zero-sized blocks are
-// dangling and need no allocator.
+// every call on a live block reaches the `A` that handed it out (blocks lost
+// in a fork child aside, see `Idle`). Zero-sized blocks are dangling and need
+// no allocator.
 unsafe impl<A: Idle, F: Fn() -> A> Allocator for Reclaim<A, F> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.new_block(layout, |a| a.allocate(layout))

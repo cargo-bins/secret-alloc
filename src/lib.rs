@@ -24,8 +24,8 @@
 //!    talc does), its first use in a fork child faults, because that memory is
 //!    fenced off there.
 //!    These keep all the memory they ever took.
-//! 3. **Wrappers:** [`Reclaim`] creates any allocator on its first allocation
-//!    and drops it (returning its memory) when its last block is freed;
+//! 3. **Wrappers:** [`Reclaim`] creates an allocator that can tell when it is
+//!    [`Idle`] (such as `SizeClass`) on its first allocation and drops it (returning its memory) when its last block is freed;
 //!    [`SliceAlloc`] lays blocks out like `SizeClass` in a buffer you provide;
 //!    [`ZeroOnDealloc`] adds zero-on-free to any allocator (giving up in-place
 //!    grow/shrink).
@@ -130,11 +130,7 @@ fn report_degrade_slow<B: Backend>(pool: &GlobalPool) {
     if noted <= REPORTED[B::INDEX].fetch_max(noted, Ordering::AcqRel) {
         return;
     }
-    let kind = [
-        BackingKind::MemfdSecret,
-        BackingKind::Mlocked,
-        BackingKind::Plain,
-    ][noted as usize - 1];
+    let kind = BackingKind::ALL[noted as usize - 1];
     if let Some(cb) = pool.on_degrade {
         // Allocator methods must not unwind.
         if std::panic::catch_unwind(|| cb(kind)).is_err() {
@@ -213,6 +209,8 @@ pub struct SizeClassConfig {
     /// Called, after the pool lock is released, each time the pool starts
     /// using a backing weaker than any it used before and weaker than its
     /// first choice (so at most twice for [`Auto`]; again in a fork child).
+    /// Calls from different threads can overlap and arrive out of order
+    /// (`Plain` before `Mlocked`), so keep the weakest backing seen.
     /// A panic in it aborts the process.
     pub on_degrade: Option<fn(BackingKind)>,
 }
@@ -247,7 +245,8 @@ pub struct PoolStats {
     pub run_bytes: usize,
     /// Address space fenced off after fork (inherited, now unmapped).
     pub dead_bytes: usize,
-    /// Frees of pointers the pool does not know (bugs, or double frees).
+    /// Frees of pointers the pool does not know: bugs, double frees, or, in a
+    /// fork child, blocks from before the fork that reach a heap built since.
     pub foreign_frees: usize,
 }
 
@@ -298,7 +297,7 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
         if cfg
             .size_class
             .page_bytes
-            .is_some_and(|p| !p.is_power_of_two() || p < 64)
+            .is_some_and(|p| !pages::valid_page_size(p))
         {
             return Err(InitError::PageBytes);
         }

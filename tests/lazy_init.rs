@@ -64,5 +64,14 @@ fn init_checks_the_page_size() {
         ..Default::default()
     };
     assert_eq!(Mlocked::init(bad), Err(InitError::PageBytes));
+    // Above the bookkeeping's 1 GiB cap.
+    let huge = PoolConfig {
+        size_class: SizeClassConfig {
+            page_bytes: Some(1 << 31),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(Mlocked::init(huge), Err(InitError::PageBytes));
     assert_eq!(Mlocked::init(PoolConfig::default()), Ok(None));
 }
