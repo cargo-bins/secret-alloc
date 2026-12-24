@@ -520,6 +520,37 @@ fn third_party_strategy_over_a_sys_allocator() {
 
 /// Our heap over an allocator that is not a sys one: no in-place chunk
 /// growth, chunks wiped and returned on drop.
+/// `Reclaim` creates its allocator on the first allocation and drops it when
+/// the last block is freed, unless pinned.
+#[test]
+fn reclaim_exists_only_while_blocks_are_live() {
+    let heap = Reclaim::new(|| SizeClass::new_in(std::alloc::Global));
+    let exists = || heap.inspect(|a| a.is_some());
+    assert!(!exists());
+    // A failed first allocation does not keep the allocator around. (Miri
+    // stops on a huge allocation instead of failing it.)
+    if !cfg!(miri) {
+        let huge = Layout::from_size_align(isize::MAX as usize / 2, 8).unwrap();
+        assert!(heap.allocate(huge).is_err());
+        assert!(!exists());
+    }
+
+    let mut v: Vec<u8, _> = Vec::new_in(&heap);
+    v.extend_from_slice(b"test pattern, not a secret");
+    let b = Box::new_in(7u64, &heap);
+    v.resize(10_000, PATTERN);
+    assert!(exists() && heap.live() == 2);
+    drop(v);
+    assert!(exists() && heap.live() == 1);
+    drop(b);
+    assert!(!exists() && heap.live() == 0);
+
+    heap.pin(|a| a.reserve(4096)).unwrap();
+    let b = Box::new_in(7u64, &heap);
+    drop(b);
+    assert!(exists());
+}
+
 #[test]
 fn size_class_over_any_allocator() {
     let heap = SizeClass::with_config(
@@ -914,8 +945,9 @@ mod linux {
         let pg = crate::backing::page_size();
         assert_eq!(maps_perms(p.addr().get() - 1).as_deref(), Some("---p"));
         assert_eq!(maps_perms(p.addr().get() + pg).as_deref(), Some("---p"));
+        // No check that `p` is unregistered now: another test's mapping may
+        // take the address as soon as it is unmapped.
         unsafe { sys::Best.deallocate(p, l) };
-        assert_eq!(sys::backing_of(p), None);
     }
 
     /// A sys allocation from before fork is fenced in the child, and freeing it

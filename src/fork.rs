@@ -1,7 +1,8 @@
 //! fork(2) handling.
 //!
 //! Regions are `MADV_DONTFORK`, so a child does not get them. The handlers
-//! hold every pool lock, the [`sys`](crate::sys) registry and (on Linux) the
+//! hold every pool lock (the [`Reclaim`](crate::Reclaim) wrapper's, which
+//! guards the heap inside), the [`sys`](crate::sys) registry and (on Linux) the
 //! list of open `memfd_secret` files across fork, so the child never inherits
 //! one locked. The child closes every listed file, including those of heaps
 //! that reset lazily, and resets its pools; the `sys` registry fences the old
@@ -35,7 +36,8 @@ pub(crate) fn creating() -> MutexGuard<'static, ()> {
 mod imp {
     use super::CREATE;
     use crate::POOLS;
-    use crate::heap::Inner;
+    use crate::Pool;
+    use crate::reclaim::State;
     use crate::sys::{Registry, registry};
     use core::cell::Cell;
     use core::mem::ManuallyDrop;
@@ -49,7 +51,7 @@ mod imp {
 
     type Guards = (
         MutexGuard<'static, ()>,
-        [Option<MutexGuard<'static, Inner>>; 4],
+        [Option<MutexGuard<'static, State<Pool>>>; 4],
         MutexGuard<'static, Registry>,
         MemFds,
     );
@@ -88,7 +90,7 @@ mod imp {
     }
     extern "C" fn child() {
         super::GENERATION.fetch_add(1, Ordering::AcqRel);
-        if let Some((create, mut pools, mut sys, fds)) = take_held() {
+        if let Some((create, pools, mut sys, fds)) = take_held() {
             // Every region's memfd_secret file, including those of heaps that
             // reset lazily: the child must not keep the parent's secrets open.
             #[cfg(target_os = "linux")]
@@ -102,10 +104,11 @@ mod imp {
             }
             #[cfg(not(target_os = "linux"))]
             let () = fds;
-            pools
-                .iter_mut()
-                .flatten()
-                .for_each(|g| g.reset_after_fork());
+            // Nobody reaches a pool's heap without its wrapper's lock, which
+            // we hold, so its own lock is free.
+            for heap in pools.iter().flatten().filter_map(|g| g.inner.as_ref()) {
+                heap.lock().reset_after_fork();
+            }
             sys.reset_after_fork();
             drop(sys);
             drop(pools);

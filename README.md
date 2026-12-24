@@ -8,7 +8,7 @@ Layers, bottom up:
 
 - `sys`: one page-granular allocator per OS mechanism (`memfd_secret`, `mlock`, `VirtualLock`, plain pages) and `sys::Best`, which picks the strongest that works.
 - Strategies are allocators over an underlying allocator. `SizeClass<A>` takes chunks from any `Source` `A` (default `sys::Best`), grows its newest chunk in place so memory stays contiguous, zeroes every freed block, and keeps in-place grow/shrink. Other allocators that take memory from a `sys` allocator (e.g. `talc` with `AllocatorSource`) plug in wrapped in `ZeroOnDealloc`.
-- `SliceAlloc` (`SizeClass` layout over your own buffer) and `ZeroOnDealloc<A>` (zero-on-free for any allocator).
+- Wrappers: `Reclaim<A>` (creates any allocator on first use and drops it, returning its memory, once its last block is freed), `SliceAlloc` (`SizeClass` layout over your own buffer) and `ZeroOnDealloc<A>` (zero-on-free for any allocator).
 - `SecretAlloc`: a zero-sized handle (like `Global`) to a process-wide `SizeClass` per backend.
 
 Every freed byte is zeroed, including the old block when a `Vec` grows and moves. Pages are excluded from core dumps where the OS allows and are not inherited by `fork` children.
@@ -19,7 +19,7 @@ The heap is checked against a small spec (refinement), with contracts on its boo
 
 Notes:
 
-- A `memfd_secret` file blocks hibernation while it exists. Pools create theirs lazily, on the first allocation (`init` maps nothing unless `reserve_bytes` is set), but keep their regions, so a process that stored a secret blocks hibernation until it exits.
+- A `memfd_secret` file blocks hibernation while it exists. The process-wide pools are wrapped in `Reclaim`: they create their memory on the first allocation and give it back (closing the file) when their last block is freed. With `reserve_bytes`, `init` maps memory up front and that pool keeps it until exit.
 - On Windows, `VirtualLock` only locks up to the process's minimum working set (about 200 KiB by default). Raise it with `SetProcessWorkingSetSize` if you need more locked memory, or allocations fall back to (or, by default, fail instead of using) plain pages.
 - Each live `sys::MemfdSecret` allocation holds its own file descriptor; use a `SizeClass` or `SecretAlloc` for many small secrets.
 - Since Linux 7.3 (and stable backports) `memfd_secret` pages are charged to the user's `RLIMIT_MEMLOCK` when first touched, and an access past the limit is `SIGBUS`. Heaps prefault every extension from the kernel side, so running out shows up as a failed allocation (or a fallback) instead.
