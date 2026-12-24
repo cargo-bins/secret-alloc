@@ -23,11 +23,14 @@
 //!    knows nothing about `fork`: if it keeps metadata inside its memory (as
 //!    talc does), its first use in a fork child faults, because that memory is
 //!    fenced off there.
-//! 3. **Wrappers for other memory:** [`SliceAlloc`] lays blocks out like
-//!    `SizeClass` in a buffer you provide; [`ZeroOnDealloc`] adds
-//!    zero-on-free to any allocator (giving up in-place grow/shrink).
+//!    These keep all the memory they ever took.
+//! 3. **Wrappers:** [`Reclaim`] creates any allocator on its first allocation
+//!    and drops it (returning its memory) when its last block is freed;
+//!    [`SliceAlloc`] lays blocks out like `SizeClass` in a buffer you provide;
+//!    [`ZeroOnDealloc`] adds zero-on-free to any allocator (giving up in-place
+//!    grow/shrink).
 //! 4. **[`SecretAlloc<B>`]**: a zero-sized handle to one process-wide
-//!    `SizeClass` per backend `B`:
+//!    `Reclaim<SizeClass>` per backend `B`:
 //!
 //!    | backend | tries | default minimum |
 //!    |---|---|---|
@@ -44,10 +47,12 @@
 //! Do not register it as `#[global_allocator]`: `RLIMIT_MEMLOCK` is far too
 //! small for a whole process.
 //!
-//! A `memfd_secret` file blocks hibernation for as long as it exists. Pools
-//! create theirs lazily, on the first allocation (or in [`Backend::init`] if
-//! [`PoolConfig::reserve_bytes`] asks for it), but never return their regions,
-//! so a process that stored a secret blocks hibernation until it exits.
+//! A `memfd_secret` file blocks hibernation for as long as it exists. The
+//! process-wide pools create theirs on the first allocation and close them
+//! when their last block is freed, so hibernation is blocked only while
+//! secrets are stored. With [`PoolConfig::reserve_bytes`], [`Backend::init`]
+//! maps memory up front instead, and that pool keeps it until the process
+//! exits.
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::marker::PhantomData;
@@ -59,6 +64,7 @@ mod backing;
 mod fork;
 mod heap;
 mod pages;
+mod reclaim;
 mod slice;
 pub mod sys;
 #[cfg(test)]
@@ -67,11 +73,17 @@ mod wrap;
 
 pub use backing::BackingKind;
 pub use heap::SizeClass;
+pub use reclaim::Reclaim;
 pub use slice::SliceAlloc;
 pub use sys::Source;
 pub use wrap::ZeroOnDealloc;
 
 pub(crate) type Pool = SizeClass<sys::Kinds>;
+
+/// A process-wide pool: created on first use, dropped (closing its
+/// `memfd_secret` files) whenever its last block is freed, unless `init`
+/// reserved memory up front.
+pub(crate) type GlobalPool = Reclaim<Pool, Box<dyn Fn() -> Pool + Send + Sync>>;
 
 impl Pool {
     /// A pool over the backings in `kinds` that `cfg.min_backing` (default
@@ -105,8 +117,9 @@ pub struct PoolConfig {
     /// below it. `None` means the backend's default (`Mlocked` for [`Auto`]).
     pub min_backing: Option<BackingKind>,
     /// Bytes mapped up front by [`Backend::init`]. The default, 0, maps
-    /// nothing until the first allocation, so a pool that is configured but
-    /// never used creates no `memfd_secret` file (which blocks hibernation).
+    /// nothing until the first allocation, and gives the memory back (closing
+    /// any `memfd_secret` file, which blocks hibernation) whenever the pool
+    /// becomes empty. Otherwise the pool keeps its memory for good.
     pub reserve_bytes: usize,
     /// Disable the `PROT_NONE` page before and after every chunk.
     pub no_guard_pages: bool,
@@ -186,7 +199,7 @@ pub enum InitError {
 }
 
 /// One pool per backend, indexed by `Sealed::INDEX`.
-static POOLS: [OnceLock<Pool>; 4] = [const { OnceLock::new() }; 4];
+static POOLS: [OnceLock<GlobalPool>; 4] = [const { OnceLock::new() }; 4];
 
 mod sealed {
     pub trait Sealed {
@@ -209,6 +222,7 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
     /// `reserve_bytes` to find out here instead.
     fn init(cfg: PoolConfig) -> Result<Option<BackingKind>, InitError> {
         let reserve = cfg.reserve_bytes;
+        let min = cfg.min_backing.unwrap_or(Self::DEFAULT_MIN);
         let mut created = false;
         let pool = new_pool::<Self>(|| {
             created = true;
@@ -220,31 +234,32 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
         if !fork::registered() {
             return Err(InitError::AtFork);
         }
-        pool.with(|p, src| {
-            if src.kinds.is_empty() {
-                return Err(InitError::NoBacking);
-            }
-            if reserve == 0 {
-                return Ok(None);
-            }
-            p.reserve(src, reserve).map_err(|_| InitError::Reserve)
-        })
+        if !Self::KINDS.iter().any(|k| *k <= min) {
+            return Err(InitError::NoBacking);
+        }
+        if reserve == 0 {
+            return Ok(None);
+        }
+        pool.pin(|p| p.with(|h, src| h.reserve(src, reserve)))
+            .map_err(|_| InitError::Reserve)
     }
 
     /// Weakest backing this pool has used so far (`None` before its first region).
     fn backing_kind() -> Option<BackingKind> {
-        POOLS[Self::INDEX].get()?.lock().backing_kind()
+        POOLS[Self::INDEX]
+            .get()?
+            .inspect(|p| p?.lock().backing_kind())
     }
 
     fn stats() -> PoolStats {
         POOLS[Self::INDEX]
             .get()
-            .map(|p| p.lock().stats())
+            .and_then(|p| p.inspect(|p| Some(p?.lock().stats())))
             .unwrap_or_default()
     }
 }
 
-fn pool<B: Backend>() -> &'static Pool {
+fn pool<B: Backend>() -> &'static GlobalPool {
     match POOLS[B::INDEX].get() {
         Some(p) => p,
         None => new_pool::<B>(PoolConfig::default),
@@ -253,9 +268,15 @@ fn pool<B: Backend>() -> &'static Pool {
 
 /// Create and publish `B`'s pool (if nobody did yet) while holding the fork
 /// creation lock, so `fork` never sees a half-created pool.
-fn new_pool<B: Backend>(cfg: impl FnOnce() -> PoolConfig) -> &'static Pool {
+fn new_pool<B: Backend>(cfg: impl FnOnce() -> PoolConfig) -> &'static GlobalPool {
+    fork::register();
     let _creating = fork::creating();
-    POOLS[B::INDEX].get_or_init(|| Pool::from_parts(cfg(), B::KINDS, B::DEFAULT_MIN))
+    POOLS[B::INDEX].get_or_init(|| {
+        let cfg = cfg();
+        Reclaim::new(Box::new(move || {
+            Pool::from_parts(cfg.clone(), B::KINDS, B::DEFAULT_MIN)
+        }))
+    })
 }
 
 macro_rules! backends {
