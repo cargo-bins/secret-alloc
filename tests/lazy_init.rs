@@ -27,3 +27,15 @@ fn init_creates_no_memfd_secret_file_until_first_use() {
     v.extend_from_slice(b"test pattern, not a secret");
     assert_eq!(secret_fds(), 1);
 }
+
+#[test]
+fn init_maps_the_reserve() {
+    use secret_alloc::{Backend, BackingKind, Plain, PoolConfig};
+
+    let cfg = PoolConfig {
+        reserve_bytes: 1,
+        ..Default::default()
+    };
+    assert_eq!(Plain::init(cfg), Ok(Some(BackingKind::Plain)));
+    assert_eq!(Plain::stats().regions, 1);
+}

@@ -214,7 +214,9 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
 
     /// Configure this backend's pool. Must run before the first allocation
     /// from it. Maps memory only if `cfg.reserve_bytes` is not 0, and then
-    /// returns the weakest backing in use; otherwise returns `None`.
+    /// returns the weakest backing in use; otherwise returns `None`, and a
+    /// backing that does not work only shows up as a failed allocation. Set
+    /// `reserve_bytes` to find out here instead.
     fn init(cfg: PoolConfig) -> Result<Option<BackingKind>, InitError> {
         let reserve = cfg.reserve_bytes;
         let mut created = false;
@@ -235,10 +237,7 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
             if reserve == 0 {
                 return Ok(None);
             }
-            match p.reserve(src, reserve) {
-                Ok(Some(kind)) => Ok(Some(kind)),
-                _ => Err(InitError::Reserve),
-            }
+            p.reserve(src, reserve).map_err(|_| InitError::Reserve)
         })
     }
 

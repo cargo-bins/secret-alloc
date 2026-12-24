@@ -27,9 +27,7 @@ jobs:
       - name: Slow tests (fork race stress test, depth-5 refinement check)
         run: cargo test --release -- --ignored
       - name: Test as root (exercises dropping CAP_IPC_LOCK in the memlock test)
-        run: |
-          bin=$(cargo test --no-run --message-format=json | jq -r 'select(.profile.test and .executable != null) | .executable')
-          sudo "$bin"
+        run: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test
 
   other-os:
     strategy:
