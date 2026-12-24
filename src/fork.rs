@@ -75,7 +75,7 @@ mod imp {
     extern "C" fn prepare() {
         let create = CREATE.lock().unwrap_or_else(PoisonError::into_inner);
         // Always in POOLS order, so this cannot deadlock with another prepare.
-        let pools = core::array::from_fn(|i| POOLS[i].get().map(|p| p.lock()));
+        let pools = core::array::from_fn(|i| POOLS[i].get().map(|p| p.heap.lock()));
         // Then the registry: nothing takes a pool lock while holding it.
         let sys = registry();
         // Last: taken under any heap's lock or the registry, never the other way.
@@ -109,6 +109,7 @@ mod imp {
             for heap in pools.iter().flatten().filter_map(|g| g.inner.as_ref()) {
                 heap.lock().reset_after_fork();
             }
+            crate::reset_degrade_after_fork();
             sys.reset_after_fork();
             drop(sys);
             drop(pools);

@@ -515,10 +515,9 @@ fn third_party_strategy_over_a_sys_allocator() {
     assert_eq!(checked.frees.get(), 4);
 }
 
-/// Our heap over an allocator that is not a sys one: no in-place chunk
-/// growth, chunks wiped and returned on drop.
-/// `Reclaim` creates its allocator on the first allocation and drops it when
-/// the last block is freed, unless pinned.
+/// `Reclaim` creates its allocator on the first allocation and drops it once
+/// it is idle, unless pinned. Zero-sized blocks and double frees do not keep
+/// it alive or drop it early.
 #[test]
 fn reclaim_exists_only_while_blocks_are_live() {
     let heap = Reclaim::new(|| SizeClass::new_in(std::alloc::Global));
@@ -531,23 +530,41 @@ fn reclaim_exists_only_while_blocks_are_live() {
         assert!(heap.allocate(huge).is_err());
         assert!(!exists());
     }
+    // Box never frees a zero-sized value; it must not count.
+    drop(Box::new_in((), &heap));
+    assert!(!exists());
 
     let mut v: Vec<u8, _> = Vec::new_in(&heap);
     v.extend_from_slice(b"test pattern, not a secret");
     let b = Box::new_in(7u64, &heap);
     v.resize(10_000, PATTERN);
-    assert!(exists() && heap.live() == 2);
     drop(v);
-    assert!(exists() && heap.live() == 1);
-    drop(b);
-    assert!(!exists() && heap.live() == 0);
+    assert!(exists());
 
-    heap.pin(|a| a.reserve(4096)).unwrap();
-    let b = Box::new_in(7u64, &heap);
+    // A double free of another block must not drop the heap under `b`.
+    let l = Layout::new::<u64>();
+    let p = heap.allocate(l).unwrap().cast::<u8>();
+    unsafe {
+        heap.deallocate(p, l);
+        heap.deallocate(p, l);
+    }
+    assert!(exists() && *b == 7);
     drop(b);
+    assert!(!exists());
+    // A double free with no allocator left is ignored.
+    unsafe { heap.deallocate(p, l) };
+    assert!(!exists());
+
+    // A failed pin does not pin; a successful one keeps the heap.
+    assert!(heap.pin(|_| Err::<(), _>(())).is_err());
+    assert!(!exists());
+    heap.pin(|a| a.reserve(4096)).unwrap();
+    drop(Box::new_in(7u64, &heap));
     assert!(exists());
 }
 
+/// Our heap over an allocator that is not a sys one: no in-place chunk
+/// growth, chunks wiped and returned on drop.
 #[test]
 fn size_class_over_any_allocator() {
     let heap = SizeClass::with_config(
@@ -1059,6 +1076,33 @@ mod linux {
             .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
             .filter(|t| t.to_string_lossy().contains("secretmem"))
             .count()
+    }
+
+    /// A fork child's pool forgets the parent's blocks, so once the child
+    /// frees its own secrets it holds no `memfd_secret` file, even though the
+    /// parent's blocks are never freed there.
+    #[test]
+    fn fork_child_releases_its_own_memfd() {
+        if !memfd_secret_available() {
+            return;
+        }
+        let parent: SecretBytes<MemfdSecret> = match try_bytes_from(b"test pattern") {
+            Ok(v) => v,
+            Err(_) => return eprintln!("memfd_secret mapping refused, skipping"),
+        };
+        let st = in_child(|| {
+            let mine: SecretBytes<MemfdSecret> = match try_bytes_from(b"test pattern") {
+                Ok(v) => v,
+                Err(_) => return 0,
+            };
+            if secret_fds() == 0 {
+                return 80;
+            }
+            drop(mine);
+            secret_fds() as i32
+        });
+        assert_eq!(exit_code(st), 0);
+        drop(parent);
     }
 
     /// A fork child closes every region's `memfd_secret` file right away,

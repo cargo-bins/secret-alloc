@@ -99,6 +99,8 @@ pub(crate) struct Pages {
     free_spans: Vec<u32>,
     /// Per size class: head of the list of spans with at least one free slot.
     partial: Vec<u32>,
+    /// Blocks handed out and not freed.
+    live: usize,
 }
 
 // SAFETY: the raw pointers are only addresses of memory owned by the heap.
@@ -119,6 +121,7 @@ impl Pages {
             spans: Vec::new(),
             free_spans: Vec::new(),
             partial: vec![NONE; classes],
+            live: 0,
         }
     }
 
@@ -353,6 +356,17 @@ impl Pages {
     }
 
     pub(crate) fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
+        let r = self.allocate_block(layout);
+        self.live += r.is_ok() as usize;
+        r
+    }
+
+    /// No block is live.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.live == 0
+    }
+
+    fn allocate_block(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
         let need = layout.size().max(layout.align());
         if need <= self.page / 2 {
             let shift = need.next_power_of_two().trailing_zeros().max(MIN_SHIFT);
@@ -373,6 +387,7 @@ impl Pages {
         let Some(b) = self.block(ptr.addr().get()) else {
             return;
         };
+        self.live -= 1;
         match b.loc {
             Loc::Small { span: sid, slot } => {
                 let page = self.page;
@@ -477,6 +492,7 @@ impl Pages {
         self.tail = None;
         self.free_spans.clear();
         self.partial.fill(NONE);
+        self.live = 0;
     }
 
     pub(crate) fn stats(&self, s: &mut PoolStats) {
