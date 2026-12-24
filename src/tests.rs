@@ -525,7 +525,7 @@ fn huge_requests_fail_without_panicking() {
     let heap = SizeClass::with_config(
         sys::Plain,
         SizeClassConfig {
-            chunk_bytes: Some(isize::MAX as usize),
+            chunk_bytes: Some(usize::MAX),
             ..Default::default()
         },
     );

@@ -25,7 +25,8 @@
 //!    fenced off there.
 //!    These keep all the memory they ever took.
 //! 3. **Wrappers:** [`Reclaim`] creates an allocator that can tell when it is
-//!    [`Idle`] (such as `SizeClass`) on its first allocation and drops it (returning its memory) when its last block is freed;
+//!    [`Idle`] (such as `SizeClass`) on its first allocation and drops it
+//!    (returning its memory) when its last block is freed;
 //!    [`SliceAlloc`] lays blocks out like `SizeClass` in a buffer you provide;
 //!    [`ZeroOnDealloc`] adds zero-on-free to any allocator (giving up in-place
 //!    grow/shrink).
