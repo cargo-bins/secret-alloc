@@ -100,3 +100,6 @@ mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性
 - 全局池现在是 `Reclaim<SizeClass<Kinds>, Box<dyn Fn>>`：只在存有 secret 时阻止休眠。`reserve_bytes > 0` 时 `init` 会 `pin`，池一直保留内存。
 - fork：prepare 拿的是 `Reclaim` 的锁（所有对内部 heap 的访问都经过它），child 里对存在的 heap 调用 `reset_after_fork`。
 - 代价：每次调用多一把锁；反复分配、释放同一个块时，每次都要重新创建和销毁 heap（memfd_secret 的创建加映射）。
+- review 修改：`Reclaim` 不再自己计数，而是问 `A` 是否空闲（新 trait `Idle`，`SizeClass` 用 `Pages` 里的活块计数实现）。这样零大小块、double free、fork 子进程里继承的块都不会影响释放。零大小块不经过 `A`。
+- 全局池的 `on_degrade` 不再在锁内调用：heap 只把降级记到原子变量里，`SecretAlloc` 在锁外报告，每种 backing 每个进程只报告一次（fork 子进程重新开始）。
+- `init` 检查 `page_bytes`（返回 `InitError::PageBytes`），因为 heap 要到第一次分配才创建，那里不能 panic。`pin` 只在成功时生效。

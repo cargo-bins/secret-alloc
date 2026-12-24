@@ -194,6 +194,8 @@ pub(crate) struct Pages {
     free_spans: Vec<u32>,
     /// Per size class: head of the list of spans with at least one free slot.
     partial: Vec<u32>,
+    /// Blocks handed out and not freed.
+    live: usize,
 }
 
 // SAFETY: the raw pointers are only addresses of memory owned by the heap.
@@ -217,6 +219,7 @@ impl Pages {
             spans: Vec::new(),
             free_spans: Vec::new(),
             partial: vec![NONE; classes],
+            live: 0,
         }
     }
 
@@ -393,7 +396,8 @@ impl Pages {
     /// - every span in use has a consistent bitmap and count, and is in its
     ///   class's free-slot list exactly when it has a free slot;
     /// - unused span ids are distinct, and `free_spans` has room for every
-    ///   span id, so freeing never allocates.
+    ///   span id, so freeing never allocates;
+    /// - `live` counts the live blocks.
     pub(crate) fn invariant(&self) -> Result<(), &'static str> {
         // Which span ids are free (each at most once).
         let mut free = vec![false; self.spans.len()];
@@ -407,7 +411,13 @@ impl Pages {
         }
         let used_spans = self.areas_invariant(&free)?;
         self.spans_invariant(&free)?;
-        self.lists_invariant(&free, used_spans)
+        self.lists_invariant(&free, used_spans)?;
+        let mut st = PoolStats::default();
+        self.stats(&mut st);
+        if self.live != st.small_blocks + st.runs {
+            return Err("live count is not the number of live blocks");
+        }
+        Ok(())
     }
 
     /// Areas and their pages; returns how many pages are spans.
@@ -686,6 +696,7 @@ impl Pages {
         requires!(layout.size() != 0);
         let r = self.allocate_inner(layout);
         if let Ok(p) = r {
+            self.live += 1;
             ensures!(
                 p.addr().get().is_multiple_of(layout.align()),
                 "new block is aligned"
@@ -697,6 +708,11 @@ impl Pages {
             );
         }
         r
+    }
+
+    /// No block is live.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.live == 0
     }
 
     fn allocate_inner(&mut self, layout: Layout) -> Result<NonNull<u8>, Fail> {
@@ -715,6 +731,7 @@ impl Pages {
     }
 
     fn free(&mut self, b: Block) {
+        self.live -= 1;
         match b.loc {
             Loc::Small { span: sid, slot } => {
                 let page = self.page;
@@ -805,6 +822,7 @@ impl Pages {
         self.tail = None;
         self.free_spans.clear();
         self.partial.fill(NONE);
+        self.live = 0;
     }
 
     pub(crate) fn stats(&self, s: &mut PoolStats) {

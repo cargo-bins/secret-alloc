@@ -49,3 +49,20 @@ fn init_maps_the_reserve() {
     drop(v);
     assert_eq!(Plain::stats().regions, 1);
 }
+
+/// A bad page size is refused by `init` (before the heap is first built,
+/// where it could only panic), and the pool is not created.
+#[test]
+fn init_checks_the_page_size() {
+    use secret_alloc::{Backend, InitError, Mlocked, PoolConfig, SizeClassConfig};
+
+    let bad = PoolConfig {
+        size_class: SizeClassConfig {
+            page_bytes: Some(100),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(Mlocked::init(bad), Err(InitError::PageBytes));
+    assert_eq!(Mlocked::init(PoolConfig::default()), Ok(None));
+}

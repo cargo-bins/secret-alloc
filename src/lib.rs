@@ -62,6 +62,7 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use std::collections::TryReserveError;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 mod backing;
 mod contract;
@@ -83,17 +84,72 @@ mod wrap;
 
 pub use backing::BackingKind;
 pub use heap::SizeClass;
-pub use reclaim::Reclaim;
+pub use reclaim::{Idle, Reclaim};
 pub use slice::SliceAlloc;
 pub use sys::Source;
 pub use wrap::ZeroOnDealloc;
 
 pub(crate) type Pool = SizeClass<sys::Kinds>;
 
-/// A process-wide pool: created on first use, dropped (closing its
-/// `memfd_secret` files) whenever its last block is freed, unless `init`
+/// A process-wide pool: its heap is created on first use and dropped
+/// (closing its `memfd_secret` files) whenever it becomes idle, unless `init`
 /// reserved memory up front.
-pub(crate) type GlobalPool = Reclaim<Pool, Box<dyn Fn() -> Pool + Send + Sync>>;
+pub(crate) struct GlobalPool {
+    heap: Reclaim<Pool, Box<dyn Fn() -> Pool + Send + Sync>>,
+    /// The user's callback. The heap itself only notes a degrade in
+    /// [`DEGRADED`], under the `Reclaim` lock; [`report_degrade`] calls this
+    /// after that lock is released.
+    on_degrade: Option<fn(BackingKind)>,
+}
+
+/// Per pool: weakest backing a heap noted since the last report, as
+/// `kind as u8 + 1` (0: none).
+static DEGRADED: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+/// Per pool: weakest backing reported to `on_degrade` in this process.
+static REPORTED: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+
+/// The global heaps' `on_degrade`: runs under the pool's locks, so it only
+/// records the backing.
+fn note_degrade<B: Backend>(kind: BackingKind) {
+    DEGRADED[B::INDEX].fetch_max(kind as u8 + 1, Ordering::AcqRel);
+}
+
+/// Call the user's `on_degrade` for a backing weaker than any reported
+/// before, outside every pool lock. Once per backing, even though heaps come
+/// and go.
+#[inline]
+fn report_degrade<B: Backend>(pool: &GlobalPool) {
+    if DEGRADED[B::INDEX].load(Ordering::Relaxed) != 0 {
+        report_degrade_slow::<B>(pool);
+    }
+}
+
+#[cold]
+fn report_degrade_slow<B: Backend>(pool: &GlobalPool) {
+    let noted = DEGRADED[B::INDEX].swap(0, Ordering::AcqRel);
+    if noted <= REPORTED[B::INDEX].fetch_max(noted, Ordering::AcqRel) {
+        return;
+    }
+    let kind = [
+        BackingKind::MemfdSecret,
+        BackingKind::Mlocked,
+        BackingKind::Plain,
+    ][noted as usize - 1];
+    if let Some(cb) = pool.on_degrade {
+        // Allocator methods must not unwind.
+        if std::panic::catch_unwind(|| cb(kind)).is_err() {
+            std::process::abort();
+        }
+    }
+}
+
+/// Fork child: report degrades again, as the heaps start over.
+#[cfg_attr(not(all(unix, not(miri))), allow(dead_code))]
+pub(crate) fn reset_degrade_after_fork() {
+    for a in DEGRADED.iter().chain(&REPORTED) {
+        a.store(0, Ordering::Relaxed);
+    }
+}
 
 impl Pool {
     /// A pool over the backings in `kinds` that `cfg.min_backing` (default
@@ -197,9 +253,13 @@ pub struct PoolStats {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InitError {
-    /// The pool already exists (configured by an earlier `init`, even a failed
-    /// one, or created by a first allocation).
+    /// The pool already exists (configured by an earlier `init`, even one
+    /// that failed after the page size check, or created by a first
+    /// allocation).
     AlreadyInitialized,
+    /// `size_class.page_bytes` is not a power of two of at least 64. The pool
+    /// is not created.
+    PageBytes,
     /// `min_backing` rules out every backing this backend has.
     NoBacking,
     /// `pthread_atfork` failed; the pool refuses to map memory.
@@ -233,6 +293,15 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
     fn init(cfg: PoolConfig) -> Result<Option<BackingKind>, InitError> {
         let reserve = cfg.reserve_bytes;
         let min = cfg.min_backing.unwrap_or(Self::DEFAULT_MIN);
+        // The heap is only built at the first allocation, where a panic must
+        // not happen: check what `Pages` would assert on.
+        if cfg
+            .size_class
+            .page_bytes
+            .is_some_and(|p| !p.is_power_of_two() || p < 64)
+        {
+            return Err(InitError::PageBytes);
+        }
         let mut created = false;
         let pool = new_pool::<Self>(|| {
             created = true;
@@ -250,21 +319,29 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
         if reserve == 0 {
             return Ok(None);
         }
-        pool.pin(|p| p.with(|h, src| h.reserve(src, reserve)))
-            .map_err(|_| InitError::Reserve)
+        let r = pool
+            .heap
+            .pin(|p| p.with(|h, src| h.reserve(src, reserve)))
+            .map_err(|_| InitError::Reserve);
+        report_degrade::<Self>(pool);
+        r
     }
 
-    /// Weakest backing this pool has used so far (`None` before its first region).
+    /// Weakest backing the pool's current heap has used (`None` while the
+    /// pool holds no memory).
     fn backing_kind() -> Option<BackingKind> {
         POOLS[Self::INDEX]
             .get()?
+            .heap
             .inspect(|p| p?.lock().backing_kind())
     }
 
+    /// Counters of the pool's current heap. They start over whenever the pool
+    /// gives its memory back (all zero while it holds none).
     fn stats() -> PoolStats {
         POOLS[Self::INDEX]
             .get()
-            .and_then(|p| p.inspect(|p| Some(p?.lock().stats())))
+            .and_then(|p| p.heap.inspect(|p| Some(p?.lock().stats())))
             .unwrap_or_default()
     }
 }
@@ -282,10 +359,14 @@ fn new_pool<B: Backend>(cfg: impl FnOnce() -> PoolConfig) -> &'static GlobalPool
     fork::register();
     let _creating = fork::creating();
     POOLS[B::INDEX].get_or_init(|| {
-        let cfg = cfg();
-        Reclaim::new(Box::new(move || {
-            Pool::from_parts(cfg.clone(), B::KINDS, B::DEFAULT_MIN)
-        }))
+        let mut cfg = cfg();
+        let on_degrade = cfg.size_class.on_degrade.replace(note_degrade::<B>);
+        GlobalPool {
+            heap: Reclaim::new(Box::new(move || {
+                Pool::from_parts(cfg.clone(), B::KINDS, B::DEFAULT_MIN)
+            })),
+            on_degrade,
+        }
     })
 }
 
@@ -335,15 +416,21 @@ impl<B: Backend> SecretAlloc<B> {
 unsafe impl<B: Backend> Allocator for SecretAlloc<B> {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        pool::<B>().allocate(layout)
+        let pool = pool::<B>();
+        let r = pool.heap.allocate(layout);
+        report_degrade::<B>(pool);
+        r
     }
     #[inline]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        pool::<B>().allocate_zeroed(layout)
+        let pool = pool::<B>();
+        let r = pool.heap.allocate_zeroed(layout);
+        report_degrade::<B>(pool);
+        r
     }
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        unsafe { pool::<B>().deallocate(ptr, layout) }
+        unsafe { pool::<B>().heap.deallocate(ptr, layout) }
     }
     #[inline]
     unsafe fn grow(
@@ -352,7 +439,10 @@ unsafe impl<B: Backend> Allocator for SecretAlloc<B> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        unsafe { pool::<B>().grow(ptr, old, new) }
+        let pool = pool::<B>();
+        let r = unsafe { pool.heap.grow(ptr, old, new) };
+        report_degrade::<B>(pool);
+        r
     }
     #[inline]
     unsafe fn grow_zeroed(
@@ -361,7 +451,10 @@ unsafe impl<B: Backend> Allocator for SecretAlloc<B> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        unsafe { pool::<B>().grow_zeroed(ptr, old, new) }
+        let pool = pool::<B>();
+        let r = unsafe { pool.heap.grow_zeroed(ptr, old, new) };
+        report_degrade::<B>(pool);
+        r
     }
     #[inline]
     unsafe fn shrink(
@@ -370,7 +463,11 @@ unsafe impl<B: Backend> Allocator for SecretAlloc<B> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        unsafe { pool::<B>().shrink(ptr, old, new) }
+        // A shrink can move the block, which may take new memory.
+        let pool = pool::<B>();
+        let r = unsafe { pool.heap.shrink(ptr, old, new) };
+        report_degrade::<B>(pool);
+        r
     }
 }
 

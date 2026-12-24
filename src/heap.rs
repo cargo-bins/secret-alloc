@@ -703,3 +703,12 @@ unsafe impl<A: Source> Allocator for SizeClass<A> {
         Ok(slice(p, new.size()))
     }
 }
+
+// SAFETY: `Pages` counts every block it hands out until it is freed; in a fork
+// child `check_fork` forgets the parent's blocks first, which the child cannot
+// use anyway.
+unsafe impl<A: Source> crate::reclaim::Idle for SizeClass<A> {
+    fn is_idle(&self) -> bool {
+        self.with(|h, _| h.pages.is_idle())
+    }
+}
