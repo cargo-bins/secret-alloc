@@ -1,0 +1,586 @@
+//! [`SizeClass`]: a pooling allocator over memory from an underlying
+//! [`Source`] allocator.
+
+#[cfg(feature = "fork")]
+mod fork;
+
+use crate::PoolStats;
+use crate::backing::{BackingKind, default_region_bytes, page_size};
+use crate::pages::{Fail, Pages};
+use crate::sys::Source;
+use core::alloc::{AllocError, Allocator, Layout};
+use core::ptr::{self, NonNull};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use zeroize::Zeroize;
+
+/// Default growth step when the heap needs more memory.
+const DEFAULT_CHUNK: usize = 64 * 1024;
+
+/// A pooling [`Allocator`] for secrets: it takes memory from the underlying
+/// allocator `A` (by default [`sys::Best`](crate::sys::Best)) in chunks and
+/// lays blocks out inside them, power-of-two size classes for small blocks and
+/// first-fit page runs for large ones.
+///
+/// It asks `A` for a chunk with room to grow
+/// ([`Source::allocate_growable`]) and then grows the newest chunk in place
+/// ([`Source::grow_in_place`]), so memory stays contiguous, large blocks fit,
+/// and a block at the end can grow without a copy. A new chunk is only taken
+/// when the newest one cannot grow.
+///
+/// It hands out exactly the requested length, zeroes every block when it is
+/// freed (so free memory is always zero), wipes the tail of an in-place
+/// shrink, wipes the old block when a resize has to move, and wipes every
+/// chunk before giving it back to `A`. Its own metadata lives on the ordinary
+/// heap.
+///
+/// After `fork`, memory from the [`sys`](crate::sys) allocators is gone in the
+/// child. Without the `fork` feature the child must not use the heap. With
+/// it, the process-wide pools are reset by the fork handlers, and any other
+/// `SizeClass` over such a source forgets its chunks on its next use (or
+/// drop) in the child; over a source whose memory the child inherits
+/// (`Source::inherited_by_fork_children`, e.g. `Global`), it keeps using
+/// them. It must not be in use by another thread while forking, or the child
+/// deadlocks on its lock.
+///
+/// Other allocators can be used as strategies too: wrap one that takes its
+/// memory from a [`sys`](crate::sys) allocator in
+/// [`ZeroOnDealloc`](crate::ZeroOnDealloc).
+pub struct SizeClass<A: Source = crate::sys::Best> {
+    source: A,
+    inner: Mutex<Inner>,
+}
+
+/// Settings for a [`SizeClass`] heap.
+#[derive(Clone, Debug, Default)]
+pub struct SizeClassConfig {
+    /// How much to take at a time when the heap needs memory (default 64 KiB).
+    pub chunk_bytes: Option<usize>,
+    /// Address space to keep for each chunk to grow into in place (default
+    /// 1 GiB on 64-bit targets, 16 MiB elsewhere), for sources that can.
+    pub region_bytes: Option<usize>,
+    /// Page size of the heap's bookkeeping (a power of two, at least 64;
+    /// default: the OS page size). Small blocks share a page; larger ones are
+    /// runs of whole pages.
+    pub page_bytes: Option<usize>,
+}
+
+struct Chunk {
+    mem: NonNull<[u8]>,
+    kind: Option<BackingKind>,
+}
+
+pub(crate) struct Inner {
+    cfg: SizeClassConfig,
+    /// Alignment of chunks.
+    page: usize,
+    chunks: Vec<Chunk>,
+    /// The only chunk is a caller's buffer ([`SliceAlloc`](crate::SliceAlloc)):
+    /// never returned, never grown.
+    fixed: bool,
+    weakest: Option<BackingKind>,
+    foreign_frees: usize,
+    pages: Pages,
+    #[cfg(feature = "fork")]
+    fork: fork::State,
+}
+
+// SAFETY: the raw pointers are addresses of memory this heap owns (or borrows
+// exclusively, when `fixed`); all access is under the lock.
+unsafe impl Send for Inner {}
+
+fn wipe(p: NonNull<u8>, len: usize) {
+    if len != 0 {
+        // SAFETY: callers pass a range of memory the heap owns and nobody else
+        // uses, under the heap lock.
+        unsafe { core::slice::from_raw_parts_mut(p.as_ptr(), len) }.zeroize();
+    }
+}
+
+fn slice(p: NonNull<u8>, len: usize) -> NonNull<[u8]> {
+    NonNull::slice_from_raw_parts(p, len)
+}
+
+/// Layout of a chunk of `len` bytes; `Err` if `len` is too large (it is a
+/// multiple of the page size, a power of two). Allocator methods must not
+/// panic, and safe code can ask for sizes near `isize::MAX`.
+fn layout(len: usize, page: usize) -> Result<Layout, AllocError> {
+    Layout::from_size_align(len, page).map_err(|_| AllocError)
+}
+
+/// Layout of a chunk we already hold, which was valid when we got it.
+fn held_layout(len: usize, page: usize) -> Layout {
+    // SAFETY: `page` is a power of two, and the source returned `len` bytes
+    // for a valid layout with this alignment, so `len` fits in `isize`.
+    unsafe { Layout::from_size_align_unchecked(len, page) }
+}
+
+impl Inner {
+    fn new<A: Source>(cfg: SizeClassConfig, _source: &A) -> Self {
+        let pages = Pages::with_page_size(cfg.page_bytes.unwrap_or_else(page_size));
+        Inner {
+            cfg,
+            page: page_size(),
+            chunks: Vec::new(),
+            fixed: false,
+            weakest: None,
+            foreign_frees: 0,
+            pages,
+            #[cfg(feature = "fork")]
+            fork: fork::State::new(_source),
+        }
+    }
+
+    /// Without the `fork` feature a fork child must not use the heap.
+    #[cfg(not(feature = "fork"))]
+    #[inline]
+    fn check_fork(&mut self) {}
+
+    fn owns(&self, addr: usize) -> bool {
+        self.chunks
+            .iter()
+            .any(|c| addr.wrapping_sub(c.mem.cast::<u8>().addr().get()) < c.mem.len())
+    }
+
+    // ---------- memory ----------
+
+    /// Give the bookkeeping at least `min` more bytes: by growing the newest
+    /// chunk in place, or (unless `extend_only`) by taking a new one.
+    fn add_memory<A: Source>(
+        &mut self,
+        src: &A,
+        min: usize,
+        extend_only: bool,
+    ) -> Result<(), AllocError> {
+        if self.fixed {
+            return Err(AllocError);
+        }
+        let exact = min
+            .max(1)
+            .checked_next_multiple_of(self.page)
+            .ok_or(AllocError)?;
+        let chunk = self.cfg.chunk_bytes.unwrap_or(DEFAULT_CHUNK);
+        let add = if extend_only {
+            exact
+        } else {
+            // Too large to round up: let `layout` refuse it.
+            exact.max(
+                chunk
+                    .checked_next_multiple_of(self.page)
+                    .unwrap_or(usize::MAX),
+            )
+        };
+        if let Some(last) = self.chunks.last_mut() {
+            let (base, old) = (last.mem.cast::<u8>(), last.mem.len());
+            // Prefer a whole chunk, but take just what is needed if that is all
+            // the source has room for.
+            for grow in [add, exact] {
+                let Some(want) = old.checked_add(grow) else {
+                    continue;
+                };
+                let Ok(new) = layout(want, self.page) else {
+                    continue;
+                };
+                // SAFETY: a live block of `src` with this layout.
+                let r = unsafe { src.grow_in_place(base, held_layout(old, self.page), new) };
+                if let Ok(len) = r {
+                    last.mem = slice(base, len);
+                    // SAFETY: the newly added part of the chunk.
+                    let mem = slice(unsafe { base.add(old) }, len - old);
+                    // If the bookkeeping cannot use it, it stays in the chunk unused.
+                    return self.pages.add(mem).map_err(|_| AllocError);
+                }
+                if grow == exact {
+                    break;
+                }
+            }
+        }
+        if extend_only {
+            return Err(AllocError);
+        }
+        self.new_chunk(src, add)
+    }
+
+    fn new_chunk<A: Source>(&mut self, src: &A, len: usize) -> Result<(), AllocError> {
+        self.chunks.try_reserve(1).map_err(|_| AllocError)?;
+        #[cfg(feature = "fork")]
+        self.fork.before_new_chunk(self.chunks.len() + 1)?;
+        let reserve = self
+            .cfg
+            .region_bytes
+            .unwrap_or_else(default_region_bytes)
+            .max(len);
+        let mem = src.allocate_growable(layout(len, self.page)?, reserve)?;
+        let base = mem.cast::<u8>();
+        let give_back = || {
+            // SAFETY: just allocated with this layout (the length it returned
+            // fits), and still zero.
+            unsafe { src.deallocate(base, held_layout(mem.len(), self.page)) }
+        };
+        #[cfg(feature = "fork")]
+        if self.fork.overlaps_dead(base.addr().get(), mem.len()) {
+            give_back();
+            return Err(AllocError);
+        }
+        if self.pages.add(mem).is_err() {
+            give_back();
+            return Err(AllocError);
+        }
+        let kind = src.backing_of(base);
+        if let Some(k) = kind
+            && self.weakest.is_none_or(|w| k.is_weaker_than(w))
+        {
+            self.weakest = Some(k);
+        }
+        self.chunks.push(Chunk { mem, kind });
+        Ok(())
+    }
+
+    // ---------- blocks ----------
+
+    fn alloc<A: Source>(&mut self, src: &A, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+        for _ in 0..3 {
+            match self.pages.allocate(layout) {
+                Ok(p) => return Ok(p),
+                Err(Fail::NeedMemory(n)) => self.add_memory(src, n, false)?,
+                Err(Fail::No) => break,
+            }
+        }
+        Err(AllocError)
+    }
+
+    fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
+        if !self.live(ptr) {
+            // Inherited from before fork: the memory is gone, nothing to wipe.
+            #[cfg(feature = "fork")]
+            if self.fork.is_dead(ptr.addr().get()) {
+                return;
+            }
+            // Not ours, or a double free: must not unwind or abort from here;
+            // count it.
+            self.foreign_frees += 1;
+            return;
+        }
+        // We handed out exactly layout.size() bytes.
+        wipe(ptr, layout.size());
+        // SAFETY: a live block, now zero.
+        unsafe { self.pages.deallocate(ptr, layout) };
+    }
+
+    fn live(&self, ptr: NonNull<u8>) -> bool {
+        self.owns(ptr.addr().get()) && self.pages.is_live(ptr)
+    }
+
+    /// New block, copy `keep` bytes, wipe and free the old one.
+    fn moved<A: Source>(
+        &mut self,
+        src: &A,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+        keep: usize,
+    ) -> Result<NonNull<u8>, AllocError> {
+        // Free memory is zero, so the new block is zero past `keep`.
+        let np = self.alloc(src, new)?;
+        // SAFETY: distinct live blocks; keep fits both.
+        unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), np.as_ptr(), keep) };
+        self.dealloc(ptr, old);
+        Ok(np)
+    }
+
+    fn grow<A: Source>(
+        &mut self,
+        src: &A,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<u8>, AllocError> {
+        if !self.live(ptr) {
+            return Err(AllocError);
+        }
+        if ptr.addr().get().is_multiple_of(new.align()) {
+            for attempt in 0..2 {
+                // SAFETY: live block of layout `old`, aligned for `new`.
+                match unsafe { self.pages.grow_in_place(ptr, old, new) } {
+                    // The added bytes were free, so they are zero.
+                    Ok(()) => return Ok(ptr),
+                    Err(Fail::NeedMemory(n))
+                        if attempt == 0 && self.add_memory(src, n, true).is_ok() => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        self.moved(src, ptr, old, new, old.size())
+    }
+
+    fn shrink<A: Source>(
+        &mut self,
+        src: &A,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<u8>, AllocError> {
+        if !self.live(ptr) {
+            return Err(AllocError);
+        }
+        // SAFETY: live block of layout `old`, aligned for `new`, 0 < new <= old.
+        if ptr.addr().get().is_multiple_of(new.align())
+            && unsafe { self.pages.shrink_in_place(ptr, old, new) }
+        {
+            // Still under the lock, so nobody got the tail yet.
+            // SAFETY: the old block's tail.
+            wipe(unsafe { ptr.add(new.size()) }, old.size() - new.size());
+            return Ok(ptr);
+        }
+        self.moved(src, ptr, old, new, new.size())
+    }
+
+    // ---------- misc ----------
+
+    pub(crate) fn reserve<A: Source>(
+        &mut self,
+        src: &A,
+        bytes: usize,
+    ) -> Result<Option<BackingKind>, AllocError> {
+        self.add_memory(src, self.pages.bytes_to_map(bytes), false)?;
+        Ok(self.weakest)
+    }
+
+    pub(crate) fn backing_kind(&self) -> Option<BackingKind> {
+        self.weakest
+    }
+
+    pub(crate) fn stats(&self) -> PoolStats {
+        let mut s = PoolStats {
+            regions: self.chunks.len(),
+            foreign_frees: self.foreign_frees,
+            #[cfg(feature = "fork")]
+            dead_bytes: self.fork.dead_bytes(),
+            ..Default::default()
+        };
+        for c in &self.chunks {
+            *match c.kind {
+                Some(BackingKind::MemfdSecret) => &mut s.memfd_secret_bytes,
+                Some(BackingKind::Mlocked) => &mut s.mlocked_bytes,
+                Some(BackingKind::Plain) | None => &mut s.plain_bytes,
+            } += c.mem.len();
+        }
+        self.pages.stats(&mut s);
+        s
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_size(&self) -> usize {
+        self.page
+    }
+
+    /// Test-only: read heap memory through the chunk's own pointer, so that
+    /// reading a freed block is not a use of a dangling user pointer.
+    #[cfg(test)]
+    pub(crate) fn peek(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
+        let c = self.chunks.iter().find(|c| {
+            let base = c.mem.cast::<u8>().addr().get();
+            base <= addr && addr + len <= base + c.mem.len()
+        })?;
+        let off = addr - c.mem.cast::<u8>().addr().get();
+        // SAFETY: inside the chunk; test code only.
+        Some(
+            unsafe { core::slice::from_raw_parts(c.mem.cast::<u8>().as_ptr().add(off), len) }
+                .to_vec(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_free_memory_zero(&self) -> bool {
+        self.pages.all_free_memory_zero()
+    }
+}
+
+impl<A: Source> Drop for SizeClass<A> {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // In a fork child that has not used the heap yet, the chunks are the
+        // parent's: gone, or fenced off. Forget them instead of returning them.
+        inner.check_fork();
+        let wipes = !inner.fixed && self.source.wipes_on_deallocate();
+        for c in inner.chunks.drain(..) {
+            if !wipes {
+                // Free memory is zero already; this wipes whatever is still live.
+                // SAFETY: nothing borrows the heap any more.
+                unsafe { &mut *c.mem.as_ptr() }.zeroize();
+            }
+            if !inner.fixed {
+                // SAFETY: a live block of the source with this layout.
+                unsafe {
+                    self.source
+                        .deallocate(c.mem.cast(), held_layout(c.mem.len(), inner.page))
+                };
+            }
+        }
+    }
+}
+
+impl SizeClass {
+    /// A heap over [`sys::Best`](crate::sys::Best) with the default config.
+    pub fn new() -> Self {
+        Self::new_in(crate::sys::Best)
+    }
+}
+
+impl Default for SizeClass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: Source> SizeClass<A> {
+    /// A heap taking its memory from `source`.
+    pub fn new_in(source: A) -> Self {
+        Self::with_config(source, SizeClassConfig::default())
+    }
+
+    /// A heap taking its memory from `source`, with settings.
+    pub fn with_config(source: A, cfg: SizeClassConfig) -> Self {
+        #[cfg(feature = "fork")]
+        crate::fork::register();
+        SizeClass {
+            inner: Mutex::new(Inner::new(cfg, &source)),
+            source,
+        }
+    }
+
+    /// The underlying allocator.
+    pub fn source(&self) -> &A {
+        &self.source
+    }
+
+    /// Never panics on poison: an allocator must not unwind.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `f` under the lock (after a fork check).
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Inner, &A) -> R) -> R {
+        let mut g = self.lock();
+        g.check_fork();
+        f(&mut g, &self.source)
+    }
+
+    /// Take at least `bytes` from the source up front; returns the weakest
+    /// backing in use, if the source reports one.
+    pub fn reserve(&self, bytes: usize) -> Result<Option<BackingKind>, AllocError> {
+        self.with(|h, src| h.reserve(src, bytes))
+    }
+
+    /// Weakest backing this heap has used so far (`None` before its first
+    /// chunk, or if the source does not say).
+    pub fn backing_kind(&self) -> Option<BackingKind> {
+        self.with(|h, _| h.backing_kind())
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        self.with(|h, _| h.stats())
+    }
+}
+
+impl SizeClass<crate::slice::NoSource> {
+    /// A heap over a fixed, zeroed buffer that never grows.
+    ///
+    /// # Safety
+    /// `buf` stays valid, zero-filled and unused by anyone else for the heap's
+    /// whole lifetime.
+    pub(crate) unsafe fn fixed(buf: NonNull<[u8]>, page: usize) -> Result<Self, AllocError> {
+        let mut inner = Inner::new(
+            SizeClassConfig {
+                page_bytes: Some(page),
+                ..Default::default()
+            },
+            &crate::slice::NoSource,
+        );
+        inner.pages.add(buf).map_err(|_| AllocError)?;
+        inner.fixed = true;
+        inner.chunks.push(Chunk {
+            mem: buf,
+            kind: None,
+        });
+        Ok(SizeClass {
+            source: crate::slice::NoSource,
+            inner: Mutex::new(inner),
+        })
+    }
+}
+
+// SAFETY:
+// * blocks stay valid until deallocated/reallocated, or the heap is dropped
+//   (which requires that no `&SizeClass` allocator is alive);
+// * blocks come from the page bookkeeping, which keeps them disjoint and
+//   inside chunks the heap owns;
+// * failed grow/shrink leave the old block untouched (the old block is only
+//   wiped after the new one was obtained, or on an in-place path);
+// * nothing in here panics on a valid call.
+unsafe impl<A: Source> Allocator for SizeClass<A> {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            return Ok(slice(layout.dangling_ptr(), 0));
+        }
+        let p = self.with(|h, src| h.alloc(src, layout))?;
+        Ok(slice(p, layout.size()))
+    }
+
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // Free memory is always zero.
+        self.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() != 0 {
+            self.with(|h, _| h.dealloc(ptr, layout));
+        }
+    }
+
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        if old.size() == 0 {
+            return self.allocate(new);
+        }
+        let p = self.with(|h, src| h.grow(src, ptr, old, new))?;
+        Ok(slice(p, new.size()))
+    }
+
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // The bytes past `old.size()` were free (zero) or are fresh.
+        unsafe { self.grow(ptr, old, new) }
+    }
+
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        if new.size() == 0 {
+            // SAFETY: caller's contract.
+            unsafe { self.deallocate(ptr, old) };
+            return Ok(slice(new.dangling_ptr(), 0));
+        }
+        let p = self.with(|h, src| h.shrink(src, ptr, old, new))?;
+        Ok(slice(p, new.size()))
+    }
+}
+
+// SAFETY: `Pages` counts every block it hands out until it is freed; in a fork
+// child (with the `fork` feature) `check_fork` forgets the parent's blocks
+// first, which the child cannot use anyway.
+unsafe impl<A: Source> crate::reclaim::Idle for SizeClass<A> {
+    fn is_idle(&self) -> bool {
+        self.with(|h, _| h.pages.is_idle())
+    }
+}
