@@ -53,22 +53,25 @@ pub(crate) fn page_size() -> usize {
 /// The list of open `memfd_secret` files that the fork handlers close in the
 /// child (`fork` feature); without the feature, nothing is listed.
 #[cfg(all(target_os = "linux", not(miri), feature = "fork"))]
-use crate::fork::memfds;
+use crate::fork::memfds::memfds;
 #[cfg(all(target_os = "linux", not(miri), not(feature = "fork")))]
-fn memfds() -> NoList {
-    NoList
-}
+use no_memfd_list::memfds;
 
 #[cfg(all(target_os = "linux", not(miri), not(feature = "fork")))]
-struct NoList;
+mod no_memfd_list {
+    pub(super) struct NoList;
 
-#[cfg(all(target_os = "linux", not(miri), not(feature = "fork")))]
-impl NoList {
-    fn reserve(&mut self) -> io::Result<()> {
-        Ok(())
+    pub(super) fn memfds() -> NoList {
+        NoList
     }
-    fn push(&mut self, _: libc::c_int) {}
-    fn remove(&mut self, _: libc::c_int) {}
+
+    impl NoList {
+        pub(super) fn reserve(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        pub(super) fn push(&mut self, _: libc::c_int) {}
+        pub(super) fn remove(&mut self, _: libc::c_int) {}
+    }
 }
 
 impl Mapping {

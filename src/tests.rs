@@ -892,7 +892,8 @@ mod linux {
             BackingKind::MemfdSecret,
         );
         let Ok(mut v) = try_vec_with_capacity::<u8, _>(64, &pool) else {
-            return; // memfd_secret unavailable or refused
+            eprintln!("memfd_secret unavailable or refused, skipping");
+            return;
         };
         v.extend_from_slice(b"test pattern, not a secret");
         let out = std::process::Command::new("sh")
