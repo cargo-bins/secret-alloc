@@ -7,9 +7,9 @@
 //! for large buffers, or as the memory under a pooling strategy such as
 //! [`SecretAlloc`](crate::SecretAlloc).
 //!
-//! Live mappings are recorded in a process-wide table, so that a fork child
-//! (which does not inherit them: `MADV_DONTFORK`) fences their addresses off
-//! and treats freeing them as a no-op, as the pools do.
+//! Live mappings are recorded in a process-wide table. A fork child does not
+//! inherit them (`MADV_DONTFORK`); with the `fork` feature it fences their
+//! addresses off and treats freeing them as a no-op, as the pools do.
 //!
 //! Limits:
 //! - Each live [`MemfdSecret`] (or `memfd_secret`-backed [`Best`]) allocation
@@ -34,11 +34,13 @@ pub(crate) struct Registry {
     live: Vec<Mapping>,
     /// Inherited from before a fork; capacity for every live mapping is
     /// reserved up front so the fork child never allocates.
+    #[cfg(feature = "fork")]
     dead: Vec<Mapping>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     live: Vec::new(),
+    #[cfg(feature = "fork")]
     dead: Vec::new(),
 });
 
@@ -52,6 +54,7 @@ impl Registry {
             .binary_search_by_key(&addr, |m| m.base.addr().get())
     }
 
+    #[cfg(feature = "fork")]
     #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
     pub(crate) fn reset_after_fork(&mut self) {
         for m in &mut self.live {
@@ -65,21 +68,31 @@ impl Registry {
     fn insert(&mut self, m: Mapping) -> Result<NonNull<u8>, AllocError> {
         let base = m.base;
         let addr = base.addr().get();
-        let dead_needed = self.live.len() + 1;
-        if self.live.try_reserve(1).is_err()
-            || self.dead.try_reserve(dead_needed).is_err()
-            || self
-                .dead
-                .iter()
-                .any(|d| m.overlaps(d.base.addr().get(), d.len))
-        {
-            // Out of memory, or a failed tombstone let the kernel reuse an
-            // inherited address.
+        #[cfg(feature = "fork")]
+        let fork_ok = {
+            let dead_needed = self.live.len() + 1;
+            // A failed tombstone could let the kernel reuse an inherited
+            // address.
+            self.dead.try_reserve(dead_needed).is_ok()
+                && !self
+                    .dead
+                    .iter()
+                    .any(|d| m.overlaps(d.base.addr().get(), d.len))
+        };
+        #[cfg(not(feature = "fork"))]
+        let fork_ok = true;
+        if self.live.try_reserve(1).is_err() || !fork_ok {
             // SAFETY: just mapped, nothing uses it.
             unsafe { m.unmap() };
             return Err(AllocError);
         }
-        let at = self.find(addr).unwrap_err();
+        let Err(at) = self.find(addr) else {
+            // A stale record at this address: only in a fork child without
+            // the `fork` feature, which must not allocate.
+            // SAFETY: just mapped, nothing uses it.
+            unsafe { m.unmap() };
+            return Err(AllocError);
+        };
         self.live.insert(at, m);
         Ok(base)
     }
@@ -97,7 +110,7 @@ impl Registry {
     ///
     /// This commits (and for `memfd_secret`, prefaults) under the registry
     /// lock, so a large in-place grow holds up every other sys allocation,
-    /// free and fork meanwhile. Moving it out would need care with `len`
+    /// free and (with the `fork` feature) fork meanwhile. Moving it out would need care with `len`
     /// against a concurrent fork's tombstone.
     fn extend(&mut self, addr: usize, want: usize) -> Option<usize> {
         let i = self.find(addr).ok()?;
@@ -121,9 +134,12 @@ fn map(
     kind: BackingKind,
     guard: bool,
 ) -> Result<NonNull<u8>, AllocError> {
-    crate::fork::register();
-    if !crate::fork::registered() {
-        return Err(AllocError);
+    #[cfg(feature = "fork")]
+    {
+        crate::fork::register();
+        if !crate::fork::registered() {
+            return Err(AllocError);
+        }
     }
     let m = Mapping::new(len, reserve.max(len), kind, guard).map_err(|e| {
         if kind == BackingKind::MemfdSecret
@@ -474,8 +490,8 @@ macro_rules! sys_allocator {
     };
 }
 
-/// The mechanisms of a process-wide pool, chosen at run time from its
-/// [`PoolConfig`](crate::PoolConfig).
+/// The mechanisms of a heap or process-wide pool, chosen at run time from its
+/// [`HeapConfig`](crate::HeapConfig).
 #[derive(Debug)]
 pub(crate) struct Kinds {
     pub(crate) kinds: Vec<BackingKind>,

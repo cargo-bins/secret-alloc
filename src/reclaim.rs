@@ -21,7 +21,7 @@ pub unsafe trait Idle: Allocator {
 }
 
 // SAFETY: `ZeroOnDealloc` hands out exactly `A`'s blocks.
-unsafe impl<A: Idle> Idle for crate::ZeroOnDealloc<A> {
+unsafe impl<A: Idle> Idle for crate::wrap::ZeroOnDealloc<A> {
     fn is_idle(&self) -> bool {
         self.0.is_idle()
     }
@@ -35,9 +35,9 @@ unsafe impl<A: Idle> Idle for crate::ZeroOnDealloc<A> {
 /// For a heap over [`sys::MemfdSecret`](crate::sys::MemfdSecret) that matters
 /// beyond memory use: a `memfd_secret` file blocks hibernation for as long as
 /// it exists. The process-wide pools behind
-/// [`SecretAlloc`](crate::SecretAlloc) are wrapped like this unless
-/// [`PoolConfig::reserve_bytes`](crate::PoolConfig::reserve_bytes) asks for
-/// memory up front.
+/// [`SecretAlloc`](crate::SecretAlloc) and every
+/// [`SecretHeap`](crate::SecretHeap) are wrapped like this (a heap with
+/// [`keep_memory`](crate::HeapConfig::keep_memory) is pinned from the start).
 ///
 /// Zero-sized blocks never reach `A`. Freeing a block that is not live (a
 /// double free) is left to `A`, or ignored when there is no `A`.
@@ -57,17 +57,17 @@ unsafe impl<A: Idle> Idle for crate::ZeroOnDealloc<A> {
 /// | plain | 68 ns | ~21 µs |
 ///
 /// With another block live it costs about the same as a kept heap. Keep one
-/// block alive across a burst, or [`pin`](Reclaim::pin) the allocator (as
-/// `reserve_bytes` does), where that matters.
+/// block alive across a burst, or [`pin`](Reclaim::pin) the allocator, where
+/// that matters.
 ///
 /// # Rules
 ///
 /// - `make` must not panic or use this allocator.
-/// - `A` runs under this lock, including any callback of its own (such as
-///   [`SizeClassConfig::on_degrade`](crate::SizeClassConfig::on_degrade)):
-///   those must not use this allocator either.
+/// - `A` runs under this lock, including any callback of its own: those must
+///   not use this allocator either.
 /// - A `Reclaim` in use by another thread while forking leaves its lock held
-///   in the child, which then deadlocks on it.
+///   in the child, which then deadlocks on it (with the `fork` feature, the
+///   handlers take the process-wide pools' locks across fork).
 pub struct Reclaim<A, F = fn() -> A> {
     make: F,
     state: Mutex<State<A>>,
@@ -80,12 +80,18 @@ pub(crate) struct State<A> {
 }
 
 impl<A, F> Reclaim<A, F> {
+    #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
     pub const fn new(make: F) -> Self {
+        Self::with_pinned(make, false)
+    }
+
+    /// `pinned`: keep the allocator from its creation on.
+    pub(crate) const fn with_pinned(make: F, pinned: bool) -> Self {
         Reclaim {
             make,
             state: Mutex::new(State {
                 inner: None,
-                pinned: false,
+                pinned,
             }),
         }
     }
@@ -112,12 +118,25 @@ impl<A: Idle> State<A> {
 impl<A: Idle, F: Fn() -> A> Reclaim<A, F> {
     /// Create the allocator if there is none and run `f` on it. If `f`
     /// succeeds, keep the allocator from then on, even when it is idle.
+    #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
     pub fn pin<R, E>(&self, f: impl FnOnce(&A) -> Result<R, E>) -> Result<R, E> {
         let mut s = self.lock();
         let r = f(s.inner.get_or_insert_with(&self.make));
         match r {
             Ok(_) => s.pinned = true,
             Err(_) => s.release_if_idle(),
+        }
+        r
+    }
+
+    /// Create the allocator if there is none and run `f` on it. If `f`
+    /// fails, an idle allocator is dropped again; otherwise it stays until a
+    /// free leaves it idle.
+    pub(crate) fn with_created<R, E>(&self, f: impl FnOnce(&A) -> Result<R, E>) -> Result<R, E> {
+        let mut s = self.lock();
+        let r = f(s.inner.get_or_insert_with(&self.make));
+        if r.is_err() {
+            s.release_if_idle();
         }
         r
     }

@@ -1,10 +1,13 @@
 //! [`SizeClass`]: a pooling allocator over memory from an underlying
 //! [`Source`] allocator.
 
+#[cfg(feature = "fork")]
+mod fork;
+
+use crate::PoolStats;
 use crate::backing::{BackingKind, default_region_bytes, page_size};
 use crate::pages::{Fail, Pages};
 use crate::sys::Source;
-use crate::{PoolStats, SizeClassConfig};
 use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::{self, NonNull};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -31,11 +34,11 @@ const DEFAULT_CHUNK: usize = 64 * 1024;
 /// heap.
 ///
 /// After `fork`, memory from the [`sys`](crate::sys) allocators is gone in the
-/// child (and their files are closed). The process-wide pools behind
-/// [`SecretAlloc`](crate::SecretAlloc) are reset by the fork handlers. Any
-/// other `SizeClass` over such a source forgets its chunks on its next use (or
+/// child. Without the `fork` feature the child must not use the heap. With
+/// it, the process-wide pools are reset by the fork handlers, and any other
+/// `SizeClass` over such a source forgets its chunks on its next use (or
 /// drop) in the child; over a source whose memory the child inherits
-/// ([`Source::inherited_by_fork_children`], e.g. `Global`), it keeps using
+/// (`Source::inherited_by_fork_children`, e.g. `Global`), it keeps using
 /// them. It must not be in use by another thread while forking, or the child
 /// deadlocks on its lock.
 ///
@@ -45,6 +48,20 @@ const DEFAULT_CHUNK: usize = 64 * 1024;
 pub struct SizeClass<A: Source = crate::sys::Best> {
     source: A,
     inner: Mutex<Inner>,
+}
+
+/// Settings for a [`SizeClass`] heap.
+#[derive(Clone, Debug, Default)]
+pub struct SizeClassConfig {
+    /// How much to take at a time when the heap needs memory (default 64 KiB).
+    pub chunk_bytes: Option<usize>,
+    /// Address space to keep for each chunk to grow into in place (default
+    /// 1 GiB on 64-bit targets, 16 MiB elsewhere), for sources that can.
+    pub region_bytes: Option<usize>,
+    /// Page size of the heap's bookkeeping (a power of two, at least 64;
+    /// default: the OS page size). Small blocks share a page; larger ones are
+    /// runs of whole pages.
+    pub page_bytes: Option<usize>,
 }
 
 struct Chunk {
@@ -57,22 +74,14 @@ pub(crate) struct Inner {
     /// Alignment of chunks.
     page: usize,
     chunks: Vec<Chunk>,
-    /// Chunks from before a fork (address, length): gone or not ours any more;
-    /// frees there are no-ops.
-    dead: Vec<(usize, usize)>,
     /// The only chunk is a caller's buffer ([`SliceAlloc`](crate::SliceAlloc)):
     /// never returned, never grown.
     fixed: bool,
-    /// The source's memory is gone in a fork child
-    /// ([`Source::inherited_by_fork_children`]).
-    forget_on_fork: bool,
     weakest: Option<BackingKind>,
-    /// Set when `weakest` got weaker; the callback runs after the lock is released.
-    pending_degrade: Option<BackingKind>,
     foreign_frees: usize,
-    /// `fork::generation()` this heap's chunks belong to.
-    generation: u64,
     pages: Pages,
+    #[cfg(feature = "fork")]
+    fork: fork::State,
 }
 
 // SAFETY: the raw pointers are addresses of memory this heap owns (or borrows
@@ -106,56 +115,30 @@ fn held_layout(len: usize, page: usize) -> Layout {
 }
 
 impl Inner {
-    fn new(cfg: SizeClassConfig, forget_on_fork: bool) -> Self {
+    fn new<A: Source>(cfg: SizeClassConfig, _source: &A) -> Self {
         let pages = Pages::with_page_size(cfg.page_bytes.unwrap_or_else(page_size));
         Inner {
             cfg,
             page: page_size(),
             chunks: Vec::new(),
-            dead: Vec::new(),
             fixed: false,
-            forget_on_fork,
             weakest: None,
-            pending_degrade: None,
             foreign_frees: 0,
-            generation: crate::fork::generation(),
             pages,
+            #[cfg(feature = "fork")]
+            fork: fork::State::new(_source),
         }
     }
 
-    fn check_fork(&mut self) {
-        if self.generation != crate::fork::generation() {
-            self.reset_after_fork();
-        }
-    }
-
-    /// Fork child: forget every chunk (the sys allocators have fenced theirs
-    /// off) and all bookkeeping. Runs inside the fork child handler for the
-    /// process-wide pools, so it neither allocates nor frees.
-    pub(crate) fn reset_after_fork(&mut self) {
-        self.generation = crate::fork::generation();
-        if !self.forget_on_fork {
-            // Ordinary memory (or a caller's buffer) is inherited: keep using
-            // it, and keep wiping it.
-            return;
-        }
-        // Capacity was reserved in new_chunk.
-        let chunks = self.chunks.drain(..);
-        self.dead
-            .extend(chunks.map(|c| (c.mem.cast::<u8>().addr().get(), c.mem.len())));
-        self.pages.forget_all();
-        self.weakest = None;
-        self.pending_degrade = None;
-    }
+    /// Without the `fork` feature a fork child must not use the heap.
+    #[cfg(not(feature = "fork"))]
+    #[inline]
+    fn check_fork(&mut self) {}
 
     fn owns(&self, addr: usize) -> bool {
         self.chunks
             .iter()
             .any(|c| addr.wrapping_sub(c.mem.cast::<u8>().addr().get()) < c.mem.len())
-    }
-
-    fn is_dead(&self, addr: usize) -> bool {
-        self.dead.iter().any(|&(a, l)| addr.wrapping_sub(a) < l)
     }
 
     // ---------- memory ----------
@@ -218,14 +201,9 @@ impl Inner {
     }
 
     fn new_chunk<A: Source>(&mut self, src: &A, len: usize) -> Result<(), AllocError> {
-        if !crate::fork::registered() {
-            // Without the fork handlers a child would reuse chunks it lost.
-            return Err(AllocError);
-        }
         self.chunks.try_reserve(1).map_err(|_| AllocError)?;
-        // reset_after_fork moves every chunk into `dead` and must not allocate.
-        let dead_needed = self.chunks.len() + 1;
-        self.dead.try_reserve(dead_needed).map_err(|_| AllocError)?;
+        #[cfg(feature = "fork")]
+        self.fork.before_new_chunk(self.chunks.len() + 1)?;
         let reserve = self
             .cfg
             .region_bytes
@@ -238,10 +216,8 @@ impl Inner {
             // fits), and still zero.
             unsafe { src.deallocate(base, held_layout(mem.len(), self.page)) }
         };
-        // After a fork whose fencing failed, a new chunk could land on
-        // inherited addresses; stale frees would then hit live blocks.
-        let (start, end) = (base.addr().get(), base.addr().get() + mem.len());
-        if self.dead.iter().any(|&(a, l)| start < a + l && a < end) {
+        #[cfg(feature = "fork")]
+        if self.fork.overlaps_dead(base.addr().get(), mem.len()) {
             give_back();
             return Err(AllocError);
         }
@@ -254,9 +230,6 @@ impl Inner {
             && self.weakest.is_none_or(|w| k.is_weaker_than(w))
         {
             self.weakest = Some(k);
-            if src.backings().first().is_some_and(|first| *first != k) {
-                self.pending_degrade = Some(k);
-            }
         }
         self.chunks.push(Chunk { mem, kind });
         Ok(())
@@ -276,14 +249,15 @@ impl Inner {
     }
 
     fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
-        let addr = ptr.addr().get();
         if !self.live(ptr) {
             // Inherited from before fork: the memory is gone, nothing to wipe.
-            // Otherwise not ours, or a double free: must not unwind or abort
-            // from here; count it.
-            if !self.is_dead(addr) {
-                self.foreign_frees += 1;
+            #[cfg(feature = "fork")]
+            if self.fork.is_dead(ptr.addr().get()) {
+                return;
             }
+            // Not ours, or a double free: must not unwind or abort from here;
+            // count it.
+            self.foreign_frees += 1;
             return;
         }
         // We handed out exactly layout.size() bytes.
@@ -379,7 +353,8 @@ impl Inner {
         let mut s = PoolStats {
             regions: self.chunks.len(),
             foreign_frees: self.foreign_frees,
-            dead_bytes: self.dead.iter().map(|d| d.1).sum(),
+            #[cfg(feature = "fork")]
+            dead_bytes: self.fork.dead_bytes(),
             ..Default::default()
         };
         for c in &self.chunks {
@@ -465,15 +440,16 @@ impl<A: Source> SizeClass<A> {
 
     /// A heap taking its memory from `source`, with settings.
     pub fn with_config(source: A, cfg: SizeClassConfig) -> Self {
+        #[cfg(feature = "fork")]
         crate::fork::register();
-        let forget_on_fork = !source.inherited_by_fork_children();
         SizeClass {
+            inner: Mutex::new(Inner::new(cfg, &source)),
             source,
-            inner: Mutex::new(Inner::new(cfg, forget_on_fork)),
         }
     }
 
     /// The underlying allocator.
+    #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
     pub fn source(&self) -> &A {
         &self.source
     }
@@ -483,22 +459,11 @@ impl<A: Source> SizeClass<A> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run `f` under the lock (after a fork check), then the `on_degrade`
-    /// callback (if the heap just started using a weaker backing) after the
-    /// lock is released.
+    /// Run `f` under the lock (after a fork check).
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Inner, &A) -> R) -> R {
         let mut g = self.lock();
         g.check_fork();
-        let r = f(&mut g, &self.source);
-        let pending = g.pending_degrade.take().zip(g.cfg.on_degrade);
-        drop(g);
-        if let Some((kind, cb)) = pending {
-            // Allocator methods must not unwind.
-            if std::panic::catch_unwind(|| cb(kind)).is_err() {
-                std::process::abort();
-            }
-        }
-        r
+        f(&mut g, &self.source)
     }
 
     /// Take at least `bytes` from the source up front; returns the weakest
@@ -530,7 +495,7 @@ impl SizeClass<crate::slice::NoSource> {
                 page_bytes: Some(page),
                 ..Default::default()
             },
-            false,
+            &crate::slice::NoSource,
         );
         inner.pages.add(buf).map_err(|_| AllocError)?;
         inner.fixed = true;
@@ -613,8 +578,8 @@ unsafe impl<A: Source> Allocator for SizeClass<A> {
 }
 
 // SAFETY: `Pages` counts every block it hands out until it is freed; in a fork
-// child `check_fork` forgets the parent's blocks first, which the child cannot
-// use anyway.
+// child (with the `fork` feature) `check_fork` forgets the parent's blocks
+// first, which the child cannot use anyway.
 unsafe impl<A: Source> crate::reclaim::Idle for SizeClass<A> {
     fn is_idle(&self) -> bool {
         self.with(|h, _| h.pages.is_idle())

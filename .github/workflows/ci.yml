@@ -22,12 +22,17 @@ jobs:
       - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features fork -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
       - run: uname -r && ulimit -l
       - run: cargo test
+      - run: cargo test --all-features
       - name: Fork race stress test
-        run: cargo test --release -- --ignored
+        run: cargo test --release --features fork -- --ignored
       - name: Test as root (exercises dropping CAP_IPC_LOCK in the memlock test)
-        run: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test
+        run: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --all-features
 
   other-os:
     strategy:
@@ -41,7 +46,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
+      - run: cargo test --all-features
 
   bsd-check:
     strategy:
@@ -55,6 +62,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal -c clippy -t ${{ matrix.target }} && rustup default stable
       - run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
+      - run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
 
   miri:
     runs-on: ubuntu-latest
@@ -63,4 +71,4 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal -c miri,rust-src && rustup default nightly
-      - run: cargo miri test
+      - run: cargo miri test --all-features

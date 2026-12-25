@@ -1,148 +1,135 @@
-//! Prototype secret allocator, in layers:
+//! Memory for secrets: an [`Allocator`] whose pages are kept out of swap
+//! (and, on Linux, out of the kernel's direct map with `memfd_secret`),
+//! excluded from core dumps where the OS allows, and zeroed before they are
+//! reused or given back.
 //!
-//! 1. **[`sys`]: OS mechanisms**, one page-granular [`Allocator`] each, plus
-//!    [`sys::Best`] which picks the strongest that works:
+//! ```
+//! use secret_alloc::{Secret, SecretBytes, try_bytes_from};
 //!
-//!    | platform | mechanisms |
-//!    |---|---|
-//!    | Linux | `sys::MemfdSecret`, `sys::Mlock`, [`sys::Plain`] |
-//!    | macOS, FreeBSD, DragonFly, NetBSD, OpenBSD | `sys::Mlock`, [`sys::Plain`] |
-//!    | Windows | `sys::VirtualLock`, [`sys::Plain`] |
+//! let Ok(bytes) = try_bytes_from(b"not a real key") else {
+//!     // No locked memory here (e.g. `RLIMIT_MEMLOCK` is 0).
+//!     return;
+//! };
+//! let key: Secret<SecretBytes> = Secret::new(bytes);
+//! assert_eq!(format!("{key:?}"), "Secret([REDACTED])");
+//! assert_eq!(key.expose().len(), 14);
+//! ```
 //!
-//!    Elsewhere (and under Miri) a heap mock that reports
-//!    [`BackingKind::Plain`] is used.
-//!    Each allocation reserves address space after it and grows in place by
-//!    committing more of it. They also implement [`Source`], which lets a
-//!    pooling allocator ask for that growth explicitly.
-//! 2. **Strategies: allocators over an underlying allocator.** [`SizeClass<A>`]
-//!    takes chunks from any [`Source`] `A` (default [`sys::Best`]) and grows
-//!    its newest chunk in place, so memory stays contiguous; it zeroes every
-//!    block it gets back and keeps in-place grow/shrink. Any other allocator
-//!    that takes its memory from a `sys` allocator works too (e.g. `talc` with
-//!    its `AllocatorSource`), wrapped in [`ZeroOnDealloc`]. Such an allocator
-//!    knows nothing about `fork`: if it keeps metadata inside its memory (as
-//!    talc does), its first use in a fork child faults, because that memory is
-//!    fenced off there.
-//!    These keep all the memory they ever took.
-//! 3. **Wrappers:** [`Reclaim`] creates an allocator that can tell when it is
-//!    [`Idle`] (such as `SizeClass`) on its first allocation and drops it
-//!    (returning its memory) when its last block is freed;
-//!    [`SliceAlloc`] lays blocks out like `SizeClass` in a buffer you provide;
-//!    [`ZeroOnDealloc`] adds zero-on-free to any allocator (giving up in-place
-//!    grow/shrink).
-//! 4. **[`SecretAlloc<B>`]**: a zero-sized handle to one process-wide
-//!    `Reclaim<SizeClass>` per backend `B`:
+//! # Which allocator
 //!
-//!    | backend | tries | default minimum |
-//!    |---|---|---|
-//!    | [`Auto`] (default) | `memfd_secret`, then `mlock`, then plain | `Mlocked` |
-//!    | [`MemfdSecret`] | `memfd_secret` only | — |
-//!    | [`Mlocked`] | `mlock`ed anonymous pages only | — |
-//!    | [`Plain`] | ordinary pages (zero on free only) | — |
+//! - [`SecretAlloc<B>`] is a zero-sized handle (like `Global`) to a
+//!   process-wide pool per backend `B`, with fixed settings. Libraries should
+//!   use it, with the default backend [`Auto`]:
 //!
-//!    [`PoolConfig::min_backing`] sets the weakest backing a pool may use.
+//!   | backend | tries | weakest allowed |
+//!   |---|---|---|
+//!   | [`Auto`] (default) | `memfd_secret`, then `mlock` | `mlock` |
+//!   | [`MemfdSecret`] | `memfd_secret` only | — |
+//!   | [`Mlocked`] | `mlock`ed (Windows: `VirtualLock`ed) pages only | — |
+//!   | [`Plain`] | ordinary pages (zero on free only) | — |
 //!
-//! Every byte handed out is zeroed before it is reused, and reallocation never
-//! leaves an unzeroed copy behind.
+//! - [`SecretHeap<B>`] is a heap you own and configure ([`HeapConfig`]);
+//!   allocate from `&heap`. There is no global configuration, so two parts
+//!   of a program cannot fight over it.
 //!
-//! Do not register it as `#[global_allocator]`: `RLIMIT_MEMLOCK` is far too
-//! small for a whole process.
+//! Both create their memory on the first allocation and give it back when
+//! their last block is freed (unless [`HeapConfig::keep_memory`] says
+//! otherwise). That matters on Linux: a `memfd_secret` file blocks
+//! hibernation for as long as it exists. The price is that a lone block
+//! that is allocated and freed over and over costs a new heap every time
+//! (about 280 µs with `memfd_secret`, 20 µs with `mlock`, against 70 ns while
+//! the heap stays). A program that does that per request should keep one
+//! block alive, or use a `SecretHeap` with `keep_memory`.
 //!
-//! A `memfd_secret` file blocks hibernation for as long as it exists. The
-//! process-wide pools create theirs on the first allocation and close them
-//! when their last block is freed, so hibernation is blocked only while
-//! secrets are stored. With [`PoolConfig::reserve_bytes`], [`Backend::init`]
-//! maps memory up front instead, and that pool keeps it until the process
-//! exits.
+//! # Handling secrets
+//!
+//! - Wrap values in [`Secret`]: its `Debug` does not print the contents.
+//!   [`SecretVec`], [`SecretBox`] and [`SecretBytes`] alone are plain `Vec` and
+//!   `Box` types, whose `Debug` does, and `.to_vec()` or `.clone()` into a
+//!   std type copies the secret onto the ordinary heap.
+//! - Read secrets straight into secret memory with [`try_read_to_end`] or
+//!   [`try_read_exact`], not through a `Vec<u8>` or `String` first.
+//! - `Vec::push` and friends abort when an allocation fails, which is likely
+//!   with a small `RLIMIT_MEMLOCK`: use the `try_` helpers.
+//!
+//! # Limits
+//!
+//! - Do not use it as `#[global_allocator]`: `RLIMIT_MEMLOCK` is far too
+//!   small for a whole process.
+//! - Linux `memfd_secret` memory cannot be pinned by the kernel
+//!   (`get_user_pages`): `O_DIRECT` reads into it, io_uring registered
+//!   buffers and `vmsplice` fail with `EFAULT`. Ordinary `read`/`write` work.
+//! - Since Linux 7.3 (and stable backports) `memfd_secret` pages count
+//!   against `RLIMIT_MEMLOCK` per user, shared by all of that user's
+//!   processes (often 8 MiB in total). Tested on Linux 6.18 and 7.0.
+//! - **fork:** pages are never inherited by a child, and `memfd_secret` files
+//!   are close-on-exec. Without the `fork` feature, a child must not use any
+//!   allocator from this crate (nor free or touch memory from before the
+//!   fork): it should only `exec` or `_exit`, and until it does it still holds
+//!   the parent's `memfd_secret` files. With the `fork` feature, `fork`
+//!   handlers close those files in the child, fence the old addresses off and
+//!   reset every heap, so the child can keep allocating; touching a secret
+//!   from before the fork still faults.
+//!
+//! # Layers
+//!
+//! With the `unstable` feature the layers underneath are public: `sys` (one
+//! page-granular allocator per OS mechanism), `SizeClass` (a heap over any
+//! such source), `Reclaim` (creates an allocator on first use, drops it when
+//! idle), `SliceAlloc` and `ZeroOnDealloc`. Their API may change.
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use std::collections::TryReserveError;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 mod backing;
+#[cfg(feature = "fork")]
 mod fork;
 mod heap;
 mod pages;
+mod read;
 mod reclaim;
+mod secret;
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod slice;
+#[cfg(feature = "unstable")]
 pub mod sys;
+#[cfg(not(feature = "unstable"))]
+#[allow(dead_code)]
+mod sys;
 #[cfg(test)]
 mod tests;
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod wrap;
 
 pub use backing::BackingKind;
-pub use heap::SizeClass;
-pub use reclaim::{Idle, Reclaim};
-pub use slice::SliceAlloc;
-pub use sys::Source;
-pub use wrap::ZeroOnDealloc;
+pub use read::{try_read_exact, try_read_to_end};
+pub use secret::Secret;
 
+#[cfg(not(feature = "unstable"))]
+use {
+    heap::{SizeClass, SizeClassConfig},
+    reclaim::Reclaim,
+};
+#[cfg(feature = "unstable")]
+pub use {
+    heap::{SizeClass, SizeClassConfig},
+    reclaim::{Idle, Reclaim},
+    slice::SliceAlloc,
+    sys::Source,
+    wrap::ZeroOnDealloc,
+};
+
+/// The heap inside a [`SecretHeap`] or a process-wide pool.
 pub(crate) type Pool = SizeClass<sys::Kinds>;
 
-/// A process-wide pool: its heap is created on first use and dropped
-/// (closing its `memfd_secret` files) whenever it becomes idle, unless `init`
-/// reserved memory up front.
-pub(crate) struct GlobalPool {
-    heap: Reclaim<Pool, Box<dyn Fn() -> Pool + Send + Sync>>,
-    /// The user's callback. The heap itself only notes a degrade in
-    /// [`DEGRADED`], under the `Reclaim` lock; [`report_degrade`] calls this
-    /// after that lock is released.
-    on_degrade: Option<fn(BackingKind)>,
-}
-
-/// Per pool: weakest backing a heap noted since the last report, as
-/// `kind as u8 + 1` (0: none).
-static DEGRADED: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
-/// Per pool: weakest backing reported to `on_degrade` in this process.
-static REPORTED: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
-
-/// The global heaps' `on_degrade`: runs under the pool's locks, so it only
-/// records the backing.
-fn note_degrade<B: Backend>(kind: BackingKind) {
-    DEGRADED[B::INDEX].fetch_max(kind as u8 + 1, Ordering::AcqRel);
-}
-
-/// Call the user's `on_degrade` for a backing weaker than any reported
-/// before, outside every pool lock. Once per backing, even though heaps come
-/// and go.
-#[inline]
-fn report_degrade<B: Backend>(pool: &GlobalPool) {
-    if DEGRADED[B::INDEX].load(Ordering::Relaxed) != 0 {
-        report_degrade_slow::<B>(pool);
-    }
-}
-
-#[cold]
-fn report_degrade_slow<B: Backend>(pool: &GlobalPool) {
-    let noted = DEGRADED[B::INDEX].swap(0, Ordering::AcqRel);
-    if noted <= REPORTED[B::INDEX].fetch_max(noted, Ordering::AcqRel) {
-        return;
-    }
-    let kind = BackingKind::ALL[noted as usize - 1];
-    if let Some(cb) = pool.on_degrade {
-        // Allocator methods must not unwind.
-        if std::panic::catch_unwind(|| cb(kind)).is_err() {
-            std::process::abort();
-        }
-    }
-}
-
-/// Fork child: report degrades again, as the heaps start over.
-#[cfg_attr(not(all(unix, not(miri))), allow(dead_code))]
-pub(crate) fn reset_degrade_after_fork() {
-    for a in DEGRADED.iter().chain(&REPORTED) {
-        a.store(0, Ordering::Relaxed);
-    }
-}
-
 impl Pool {
-    /// A pool over the backings in `kinds` that `cfg.min_backing` (default
+    /// A heap over the backings in `kinds` that `cfg.min_backing` (default
     /// `default_min`) allows.
     pub(crate) fn from_parts(
-        cfg: PoolConfig,
+        cfg: &HeapConfig,
         kinds: &[BackingKind],
         default_min: BackingKind,
     ) -> Self {
@@ -158,56 +145,48 @@ impl Pool {
             kinds,
             guard: !cfg.no_guard_pages,
         };
-        SizeClass::with_config(src, cfg.size_class)
+        SizeClass::with_config(src, cfg.size_class())
     }
 }
 
-/// Settings for a process-wide pool ([`Backend::init`]): which memory it
-/// uses, plus the settings of its [`SizeClass`] heap.
+/// Settings for a [`SecretHeap`].
 #[derive(Clone, Debug, Default)]
-pub struct PoolConfig {
-    /// Weakest backing the pool may use; allocations fail rather than go
+pub struct HeapConfig {
+    /// Weakest backing the heap may use; allocations fail rather than go
     /// below it. `None` means the backend's default (`Mlocked` for [`Auto`]).
     pub min_backing: Option<BackingKind>,
-    /// Bytes mapped up front by [`Backend::init`]. The default, 0, maps
-    /// nothing until the first allocation, and gives the memory back (closing
-    /// any `memfd_secret` file, which blocks hibernation) whenever the pool
-    /// becomes empty. Otherwise the pool keeps its memory for good.
-    pub reserve_bytes: usize,
+    /// Keep all memory the heap takes until it is dropped. By default the
+    /// heap gives its memory back (closing any `memfd_secret` file, which
+    /// blocks hibernation) whenever its last block is freed, and takes new
+    /// memory on the next allocation.
+    pub keep_memory: bool,
     /// Disable the `PROT_NONE` page before and after every chunk.
     pub no_guard_pages: bool,
-    /// The pool's heap.
-    pub size_class: SizeClassConfig,
+    /// How much to take at a time when the heap needs memory (default 64 KiB).
+    pub chunk_bytes: Option<usize>,
+    /// Address space to keep for each chunk to grow into in place (default
+    /// 1 GiB on 64-bit targets, 16 MiB elsewhere).
+    pub region_bytes: Option<usize>,
+    /// Page size of the heap's bookkeeping (a power of two, at least 64;
+    /// default: the OS page size). Small blocks share a page; larger ones are
+    /// runs of whole pages.
+    pub page_bytes: Option<usize>,
     #[cfg(test)]
     pub(crate) simulate_no_memfd_secret: bool,
     #[cfg(test)]
     pub(crate) simulate_no_mlock: bool,
 }
 
-/// Settings for a [`SizeClass`] ([`SizeClass::with_config`]), also used by the
-/// process-wide pools ([`PoolConfig::size_class`]).
-#[derive(Clone, Debug, Default)]
-pub struct SizeClassConfig {
-    /// How much to take at a time when the heap needs memory (default 64 KiB).
-    pub chunk_bytes: Option<usize>,
-    /// Address space to keep for each chunk to grow into in place (default
-    /// 1 GiB on 64-bit targets, 16 MiB elsewhere), for sources that can.
-    pub region_bytes: Option<usize>,
-    /// Page size of the heap's bookkeeping (a power of two, at least 64;
-    /// default: the OS page size). Small blocks share a page; larger ones are
-    /// runs of whole pages.
-    pub page_bytes: Option<usize>,
-    /// Called, after the pool lock is released, each time the pool starts
-    /// using a backing weaker than any it used before and weaker than its
-    /// first choice (so at most twice for [`Auto`]; again in a fork child).
-    /// Calls from different threads can overlap and arrive out of order
-    /// (`Plain` before `Mlocked`), so keep the weakest backing seen.
-    /// A panic in it aborts the process.
-    pub on_degrade: Option<fn(BackingKind)>,
-}
+impl HeapConfig {
+    fn size_class(&self) -> SizeClassConfig {
+        SizeClassConfig {
+            chunk_bytes: self.chunk_bytes,
+            region_bytes: self.region_bytes,
+            page_bytes: self.page_bytes,
+        }
+    }
 
-#[cfg(test)]
-impl PoolConfig {
+    #[cfg(test)]
     fn simulated_off(&self, kind: BackingKind) -> bool {
         match kind {
             BackingKind::MemfdSecret => self.simulate_no_memfd_secret,
@@ -217,9 +196,29 @@ impl PoolConfig {
     }
 }
 
-/// Counters from [`Backend::stats`] or [`SizeClass::stats`]. `regions` counts
-/// chunks; memory whose source does not report its backing counts as
-/// `plain_bytes`.
+/// Why [`SecretHeap::new`] refused a [`HeapConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// `page_bytes` is not a power of two in the supported range.
+    PageBytes,
+    /// `min_backing` rules out every backing of this backend.
+    NoBacking,
+}
+
+impl core::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            ConfigError::PageBytes => "unsupported page_bytes",
+            ConfigError::NoBacking => "min_backing rules out every backing",
+        })
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Counters from [`SecretHeap::stats`] or [`Backend::stats`]. `regions`
+/// counts chunks. They describe the heap's current memory and start over
+/// when it gives its memory back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
     pub regions: usize,
@@ -236,30 +235,156 @@ pub struct PoolStats {
     pub run_bytes: usize,
     /// Address space fenced off after fork (inherited, now unmapped).
     pub dead_bytes: usize,
-    /// Frees of pointers the pool does not know: bugs, double frees, or, in a
+    /// Frees of pointers the heap does not know: bugs, double frees, or, in a
     /// fork child, blocks from before the fork that reach a heap built since.
     pub foreign_frees: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum InitError {
-    /// The pool already exists (configured by an earlier `init`, even one
-    /// that failed after the page size check, or created by a first
-    /// allocation).
-    AlreadyInitialized,
-    /// `size_class.page_bytes` is not a power of two of at least 64. The pool
-    /// is not created.
-    PageBytes,
-    /// `min_backing` rules out every backing this backend has.
-    NoBacking,
-    /// `pthread_atfork` failed; the pool refuses to map memory.
-    AtFork,
-    /// Could not map the reserve with the allowed backings.
-    Reserve,
+/// The heap of a [`SecretHeap`] or a process-wide pool.
+type Shared = Reclaim<Pool, Box<dyn Fn() -> Pool + Send + Sync>>;
+
+fn shared<B: Backend>(cfg: HeapConfig) -> Shared {
+    let keep = cfg.keep_memory;
+    Reclaim::with_pinned(
+        Box::new(move || Pool::from_parts(&cfg, B::KINDS, B::DEFAULT_MIN)),
+        keep,
+    )
 }
 
+/// A secret heap you own, over the backings of `B`. Allocate from `&heap`:
+///
+/// ```
+/// use secret_alloc::{HeapConfig, SecretHeap, try_vec_with_capacity};
+///
+/// let heap = SecretHeap::<secret_alloc::Plain>::new(HeapConfig::default())?;
+/// let v = try_vec_with_capacity::<u8, _>(32, &heap)?;
+/// # drop(v);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// Dropping it while blocks are live is prevented by the borrow. It must not
+/// be in use by another thread while the process forks.
+pub struct SecretHeap<B: Backend = Auto> {
+    heap: Shared,
+    _backend: PhantomData<B>,
+}
+
+impl<B: Backend> SecretHeap<B> {
+    pub fn new(cfg: HeapConfig) -> Result<Self, ConfigError> {
+        if cfg.page_bytes.is_some_and(|p| !pages::valid_page_size(p)) {
+            return Err(ConfigError::PageBytes);
+        }
+        let min = cfg.min_backing.unwrap_or(B::DEFAULT_MIN);
+        if !B::KINDS.iter().any(|k| *k <= min) {
+            return Err(ConfigError::NoBacking);
+        }
+        Ok(SecretHeap {
+            heap: shared::<B>(cfg),
+            _backend: PhantomData,
+        })
+    }
+
+    /// Map at least `bytes` now (to find out early whether, and with what,
+    /// the heap can get memory). Returns the weakest backing in use. Unless
+    /// `keep_memory` is set, the memory goes back when the heap next becomes
+    /// idle.
+    pub fn reserve(&self, bytes: usize) -> Result<BackingKind, AllocError> {
+        self.heap
+            .with_created(|p| p.reserve(bytes))?
+            .ok_or(AllocError)
+    }
+
+    /// Weakest backing the heap's current memory uses (`None` while it has
+    /// none).
+    pub fn backing_kind(&self) -> Option<BackingKind> {
+        self.heap.inspect(|p| p?.backing_kind())
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        self.heap
+            .inspect(|p| p.map(SizeClass::stats))
+            .unwrap_or_default()
+    }
+}
+
+impl<B: Backend> core::fmt::Debug for SecretHeap<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SecretHeap").finish_non_exhaustive()
+    }
+}
+
+macro_rules! forward_allocator {
+    ($ty:ty) => {
+        // SAFETY: forwards every call to the same heap.
+        unsafe impl<B: Backend> Allocator for $ty {
+            #[inline]
+            fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                let h = self.shared();
+                h.allocate(layout)
+            }
+            #[inline]
+            fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                let h = self.shared();
+                h.allocate_zeroed(layout)
+            }
+            #[inline]
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                let h = self.shared();
+                unsafe { h.deallocate(ptr, layout) }
+            }
+            #[inline]
+            unsafe fn grow(
+                &self,
+                ptr: NonNull<u8>,
+                old: Layout,
+                new: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                let h = self.shared();
+                unsafe { h.grow(ptr, old, new) }
+            }
+            #[inline]
+            unsafe fn grow_zeroed(
+                &self,
+                ptr: NonNull<u8>,
+                old: Layout,
+                new: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                let h = self.shared();
+                unsafe { h.grow_zeroed(ptr, old, new) }
+            }
+            #[inline]
+            unsafe fn shrink(
+                &self,
+                ptr: NonNull<u8>,
+                old: Layout,
+                new: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                let h = self.shared();
+                unsafe { h.shrink(ptr, old, new) }
+            }
+        }
+    };
+}
+
+impl<B: Backend> SecretHeap<B> {
+    #[inline]
+    fn shared(&self) -> &Shared {
+        &self.heap
+    }
+}
+
+impl<B: Backend> SecretAlloc<B> {
+    #[inline]
+    fn shared(&self) -> &'static Shared {
+        pool::<B>()
+    }
+}
+
+forward_allocator!(SecretHeap<B>);
+forward_allocator!(SecretAlloc<B>);
+
 /// One pool per backend, indexed by `Sealed::INDEX`.
-static POOLS: [OnceLock<GlobalPool>; 4] = [const { OnceLock::new() }; 4];
+static POOLS: [OnceLock<Shared>; 4] = [const { OnceLock::new() }; 4];
 
 mod sealed {
     pub trait Sealed {
@@ -267,97 +392,50 @@ mod sealed {
     }
 }
 
-/// Where a [`SecretAlloc`] gets its pages. Sealed: one of [`Auto`],
-/// [`MemfdSecret`], [`Mlocked`], [`Plain`].
+/// Which memory a [`SecretAlloc`] or [`SecretHeap`] uses. Sealed: one of
+/// [`Auto`], [`MemfdSecret`], [`Mlocked`], [`Plain`].
 pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
-    /// Backings tried for a new region, strongest first.
+    /// Backings tried for new memory, strongest first.
     const KINDS: &'static [BackingKind];
-    /// `min_backing` when the config leaves it unset.
+    /// Weakest backing allowed when the config does not say.
     const DEFAULT_MIN: BackingKind;
 
-    /// Configure this backend's pool. Must run before the first allocation
-    /// from it. Maps memory only if `cfg.reserve_bytes` is not 0, and then
-    /// returns the weakest backing in use; otherwise returns `None`, and a
-    /// backing that does not work only shows up as a failed allocation. Set
-    /// `reserve_bytes` to find out here instead.
-    fn init(cfg: PoolConfig) -> Result<Option<BackingKind>, InitError> {
-        let reserve = cfg.reserve_bytes;
-        let min = cfg.min_backing.unwrap_or(Self::DEFAULT_MIN);
-        // The heap is only built at the first allocation, where a panic must
-        // not happen: check what `Pages` would assert on.
-        if cfg
-            .size_class
-            .page_bytes
-            .is_some_and(|p| !pages::valid_page_size(p))
-        {
-            return Err(InitError::PageBytes);
-        }
-        let mut created = false;
-        let pool = new_pool::<Self>(|| {
-            created = true;
-            cfg
-        });
-        if !created {
-            return Err(InitError::AlreadyInitialized);
-        }
-        if !fork::registered() {
-            return Err(InitError::AtFork);
-        }
-        if !Self::KINDS.iter().any(|k| *k <= min) {
-            return Err(InitError::NoBacking);
-        }
-        if reserve == 0 {
-            return Ok(None);
-        }
-        let r = pool
-            .heap
-            .pin(|p| p.with(|h, src| h.reserve(src, reserve)))
-            .map_err(|_| InitError::Reserve);
-        report_degrade::<Self>(pool);
-        r
-    }
-
-    /// Weakest backing the pool's current heap has used (`None` while the
-    /// pool holds no memory).
+    /// Weakest backing the process-wide pool's current memory uses (`None`
+    /// while it has none).
     fn backing_kind() -> Option<BackingKind> {
-        POOLS[Self::INDEX]
-            .get()?
-            .heap
-            .inspect(|p| p?.lock().backing_kind())
+        POOLS[Self::INDEX].get()?.inspect(|p| p?.backing_kind())
     }
 
-    /// Counters of the pool's current heap. They start over whenever the pool
-    /// gives its memory back (all zero while it holds none).
+    /// Counters of the process-wide pool's current memory.
     fn stats() -> PoolStats {
         POOLS[Self::INDEX]
             .get()
-            .and_then(|p| p.heap.inspect(|p| Some(p?.lock().stats())))
+            .and_then(|p| p.inspect(|p| p.map(SizeClass::stats)))
             .unwrap_or_default()
     }
 }
 
-fn pool<B: Backend>() -> &'static GlobalPool {
+#[inline]
+fn pool<B: Backend>() -> &'static Shared {
     match POOLS[B::INDEX].get() {
         Some(p) => p,
-        None => new_pool::<B>(PoolConfig::default),
+        None => new_pool::<B>(),
     }
 }
 
-/// Create and publish `B`'s pool (if nobody did yet) while holding the fork
-/// creation lock, so `fork` never sees a half-created pool.
-fn new_pool<B: Backend>(cfg: impl FnOnce() -> PoolConfig) -> &'static GlobalPool {
-    fork::register();
+/// Create and publish `B`'s pool (if nobody did yet), under the fork
+/// handlers' creation lock so that a fork never sees a half-created pool.
+#[cold]
+fn new_pool<B: Backend>() -> &'static Shared {
+    #[cfg(feature = "fork")]
     let _creating = fork::creating();
-    POOLS[B::INDEX].get_or_init(|| {
-        let mut cfg = cfg();
-        let on_degrade = cfg.size_class.on_degrade.replace(note_degrade::<B>);
-        GlobalPool {
-            heap: Reclaim::new(Box::new(move || {
-                Pool::from_parts(cfg.clone(), B::KINDS, B::DEFAULT_MIN)
-            })),
-            on_degrade,
-        }
-    })
+    POOLS[B::INDEX].get_or_init(|| shared::<B>(HeapConfig::default()))
+}
+
+/// The process-wide pools, for the fork handlers.
+#[cfg(all(feature = "fork", unix, not(miri)))]
+pub(crate) fn pools() -> &'static [OnceLock<Shared>; 4] {
+    &POOLS
 }
 
 macro_rules! backends {
@@ -377,7 +455,7 @@ macro_rules! backends {
 
 backends! {
     /// `memfd_secret`, falling back to `mlock`, and to plain pages only if
-    /// `min_backing` allows it.
+    /// a [`SecretHeap`]'s `min_backing` allows it.
     Auto = 0, [MemfdSecret, Mlocked, Plain], Mlocked;
     /// `memfd_secret` only.
     MemfdSecret = 1, [MemfdSecret], MemfdSecret;
@@ -387,77 +465,14 @@ backends! {
     Plain = 3, [Plain], Plain;
 }
 
-/// Shorthand for `Auto::init`.
-pub fn init(cfg: PoolConfig) -> Result<Option<BackingKind>, InitError> {
-    Auto::init(cfg)
-}
-
-/// Handle to the process-wide pool of backend `B`.
+/// Handle to the process-wide pool of backend `B`. It has fixed settings;
+/// use a [`SecretHeap`] for others.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SecretAlloc<B: Backend = Auto>(PhantomData<B>);
 
 impl<B: Backend> SecretAlloc<B> {
     pub const fn new() -> Self {
         SecretAlloc(PhantomData)
-    }
-}
-
-// SAFETY: forwards to the backend's pool, which lives for the rest of the process.
-unsafe impl<B: Backend> Allocator for SecretAlloc<B> {
-    #[inline]
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let pool = pool::<B>();
-        let r = pool.heap.allocate(layout);
-        report_degrade::<B>(pool);
-        r
-    }
-    #[inline]
-    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let pool = pool::<B>();
-        let r = pool.heap.allocate_zeroed(layout);
-        report_degrade::<B>(pool);
-        r
-    }
-    #[inline]
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        unsafe { pool::<B>().heap.deallocate(ptr, layout) }
-    }
-    #[inline]
-    unsafe fn grow(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        let pool = pool::<B>();
-        let r = unsafe { pool.heap.grow(ptr, old, new) };
-        report_degrade::<B>(pool);
-        r
-    }
-    #[inline]
-    unsafe fn grow_zeroed(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        let pool = pool::<B>();
-        let r = unsafe { pool.heap.grow_zeroed(ptr, old, new) };
-        report_degrade::<B>(pool);
-        r
-    }
-    #[inline]
-    unsafe fn shrink(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // A shrink can move the block, which may take new memory.
-        let pool = pool::<B>();
-        let r = unsafe { pool.heap.shrink(ptr, old, new) };
-        report_degrade::<B>(pool);
-        r
     }
 }
 
