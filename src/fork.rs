@@ -13,8 +13,6 @@
 //! they exec (the files are `O_CLOEXEC`), and their pools are not reset.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(all(target_os = "linux", not(miri)))]
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Bumped in every fork child. A heap whose regions belong to an older
 /// generation resets itself before its next use.
@@ -24,47 +22,49 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// Every open memfd_secret file of a region. The fork handlers hold this lock
-/// across fork and the child closes them all, so a child never keeps the
-/// parent's secret files open, whether or not it ever touches the heap that
-/// owned them.
+/// The list of open `memfd_secret` files, closed in the fork child.
 #[cfg(all(target_os = "linux", not(miri)))]
-static MEMFDS: Mutex<Vec<libc::c_int>> = Mutex::new(Vec::new());
+pub(crate) mod memfds {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-#[cfg(all(target_os = "linux", not(miri)))]
-pub(crate) struct MemFds(MutexGuard<'static, Vec<libc::c_int>>);
+    /// Every open memfd_secret file of a region. The fork handlers hold this lock
+    /// across fork and the child closes them all, so a child never keeps the
+    /// parent's secret files open, whether or not it ever touches the heap that
+    /// owned them.
+    static MEMFDS: Mutex<Vec<libc::c_int>> = Mutex::new(Vec::new());
 
-#[cfg(all(target_os = "linux", not(miri)))]
-pub(crate) fn memfds() -> MemFds {
-    MemFds(MEMFDS.lock().unwrap_or_else(PoisonError::into_inner))
-}
+    pub(crate) struct MemFds(MutexGuard<'static, Vec<libc::c_int>>);
 
-#[cfg(all(target_os = "linux", not(miri)))]
-impl MemFds {
-    /// Room to list one more file, so that listing it cannot fail.
-    pub(crate) fn reserve(&mut self) -> std::io::Result<()> {
-        self.0
-            .try_reserve(1)
-            .map_err(|_| std::io::ErrorKind::OutOfMemory.into())
+    pub(crate) fn memfds() -> MemFds {
+        MemFds(MEMFDS.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub(crate) fn push(&mut self, fd: libc::c_int) {
-        self.0.push(fd);
-    }
-
-    pub(crate) fn remove(&mut self, fd: libc::c_int) {
-        if let Some(i) = self.0.iter().position(|f| *f == fd) {
-            self.0.swap_remove(i);
+    impl MemFds {
+        /// Room to list one more file, so that listing it cannot fail.
+        pub(crate) fn reserve(&mut self) -> std::io::Result<()> {
+            self.0
+                .try_reserve(1)
+                .map_err(|_| std::io::ErrorKind::OutOfMemory.into())
         }
-    }
 
-    /// Fork child: close every listed file. Their `Mapping`s forget them in
-    /// `reset_after_fork`.
-    fn close_all(&mut self) {
-        for fd in self.0.drain(..) {
-            // SAFETY: listed region files, owned by their `SecretFd`s, which
-            // never close them in the child.
-            unsafe { libc::close(fd) };
+        pub(crate) fn push(&mut self, fd: libc::c_int) {
+            self.0.push(fd);
+        }
+
+        pub(crate) fn remove(&mut self, fd: libc::c_int) {
+            if let Some(i) = self.0.iter().position(|f| *f == fd) {
+                self.0.swap_remove(i);
+            }
+        }
+
+        /// Fork child: close every listed file. Their `Mapping`s forget them in
+        /// `reset_after_fork`.
+        pub(crate) fn close_all(&mut self) {
+            for fd in self.0.drain(..) {
+                // SAFETY: listed region files, owned by their `SecretFd`s, which
+                // never close them in the child.
+                unsafe { libc::close(fd) };
+            }
         }
     }
 }
@@ -80,7 +80,7 @@ mod imp {
     use std::sync::{MutexGuard, Once};
 
     #[cfg(target_os = "linux")]
-    use super::MemFds;
+    use super::memfds::{MemFds, memfds};
     #[cfg(not(target_os = "linux"))]
     type MemFds = ();
 
@@ -113,7 +113,7 @@ mod imp {
         let sys = registry();
         // Last: taken under any heap's lock or the registry, never the other way.
         #[cfg(target_os = "linux")]
-        let fds = super::memfds();
+        let fds = memfds();
         #[cfg(not(target_os = "linux"))]
         let fds = ();
         HELD.set(ManuallyDrop::new(Some((pools, sys, fds))));

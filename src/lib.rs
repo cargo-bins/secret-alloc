@@ -78,7 +78,11 @@
 //!   the child can keep allocating; a [`SecretHeap`] resets itself on its
 //!   next use there. Touching a secret from before the fork still faults. The
 //!   handlers do not take a `SecretHeap`'s lock: one in use by another thread
-//!   while the process forks hangs the child when it touches that heap.
+//!   while the process forks hangs the child when it touches that heap. They
+//!   are registered by the process's first allocation from this crate, so a
+//!   fork at the same time as that allocation can miss them and hang the
+//!   child: make one allocation (any backend) before another thread may
+//!   fork.
 //!
 //! # Layers
 //!
@@ -249,16 +253,8 @@ pub struct PoolStats {
     pub foreign_frees: usize,
 }
 
-/// The heap of a [`SecretHeap`] or a process-wide pool.
-type Shared = Reclaim<Pool, Box<dyn Fn() -> Pool + Send + Sync>>;
-
-fn shared<B: Backend>(cfg: HeapConfig) -> Shared {
-    let keep = cfg.keep_memory;
-    Reclaim::with_pinned(
-        Box::new(move || Pool::from_parts(&cfg, B::KINDS, B::DEFAULT_MIN)),
-        keep,
-    )
-}
+/// The heap of a [`SecretHeap`]: built from its config when first needed.
+type HeapOf = Reclaim<Pool, Box<dyn Fn() -> Pool + Send + Sync>>;
 
 /// A secret heap you own, over the backings of `B`. Allocate from `&heap`:
 ///
@@ -274,7 +270,7 @@ fn shared<B: Backend>(cfg: HeapConfig) -> Shared {
 /// Dropping it while blocks are live is prevented by the borrow. It must not
 /// be in use by another thread while the process forks.
 pub struct SecretHeap<B: Backend = Auto> {
-    heap: Shared,
+    heap: HeapOf,
     _backend: PhantomData<B>,
 }
 
@@ -287,8 +283,10 @@ impl<B: Backend> SecretHeap<B> {
         if !B::KINDS.iter().any(|k| *k <= min) {
             return Err(ConfigError::NoBacking);
         }
+        let keep = cfg.keep_memory;
+        let make = move || Pool::from_parts(&cfg, B::KINDS, B::DEFAULT_MIN);
         Ok(SecretHeap {
-            heap: shared::<B>(cfg),
+            heap: Reclaim::with_pinned(Box::new(make), keep),
             _backend: PhantomData,
         })
     }
@@ -377,7 +375,7 @@ macro_rules! forward_allocator {
 
 impl<B: Backend> SecretHeap<B> {
     #[inline]
-    fn shared(&self) -> &Shared {
+    fn shared(&self) -> &HeapOf {
         &self.heap
     }
 }
@@ -394,15 +392,6 @@ forward_allocator!(SecretAlloc<B>);
 
 /// The heap behind [`SecretAlloc`], with fixed settings.
 pub(crate) type GlobalPool = Reclaim<Pool>;
-
-/// One pool per backend, indexed by `Sealed::INDEX`. They create their heaps
-/// lazily, so they can simply exist from the start.
-pub(crate) static POOLS: [GlobalPool; 4] = [
-    global_pool::<Auto>(),
-    global_pool::<MemfdSecret>(),
-    global_pool::<Mlocked>(),
-    global_pool::<Plain>(),
-];
 
 const fn global_pool<B: Backend>() -> GlobalPool {
     Reclaim::new(|| Pool::from_parts(&HeapConfig::default(), B::KINDS, B::DEFAULT_MIN))
@@ -448,7 +437,21 @@ macro_rules! backends {
             const KINDS: &'static [BackingKind] = &[$(BackingKind::$kind),+];
             const DEFAULT_MIN: BackingKind = BackingKind::$min;
         }
-    )+};
+    )+
+        /// One pool per backend, indexed by `Sealed::INDEX`. They create their
+        /// heaps lazily, so they can simply exist from the start.
+        pub(crate) static POOLS: [GlobalPool; [$($idx),+].len()] = [$(global_pool::<$name>()),+];
+
+        // Each backend's INDEX is its place in POOLS.
+        const _: () = {
+            let mut i = 0;
+            $(
+                assert!(<$name as sealed::Sealed>::INDEX == i);
+                i += 1;
+            )+
+            let _ = i;
+        };
+    };
 }
 
 backends! {

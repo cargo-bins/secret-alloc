@@ -123,3 +123,9 @@ mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性
 - README 示例改用无缓冲的 `File`：`Stdin`、`BufReader` 会在普通堆上的缓冲区里留一份副本。
 - fork 文档：没开 `fork` 时不能在分配 secret 之后 daemonize（子进程的其它映射会落到原来的位置，heap 会在里面分配块，没有任何报错）；开了 `fork` 时 `SecretHeap` 的锁不在 fork 处理里，另一个线程正在用它时 fork，子进程会卡住。
 - memfd 列表移到 `fork.rs`（`MemFds` guard 类型，没开 feature 时是空实现）；需要 `fork` 的测试集中到一个 `mod fork`；新增默认构建下 `Command` 子进程拿不到 secretmem fd 的测试。
+
+#### review 6505852564 后
+
+- 文档：开了 `fork` 时，fork 处理函数在进程第一次分配时才注册；另一个线程在这次分配的同时 fork，子进程可能错过处理函数而卡住。要在别的线程可能 fork 之前先分配一次（任何 backend 都行）。
+- `POOLS` 由 `backends!` 宏生成，并在编译期检查每个 backend 的 `INDEX` 等于它在数组里的位置。
+- memfd 列表的 `cfg` 各收进一个模块（`fork::memfds`、`backing::no_memfd_list`）。
