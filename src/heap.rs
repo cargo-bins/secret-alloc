@@ -557,7 +557,6 @@ impl<A: Source> SizeClass<A> {
     }
 
     /// The underlying allocator.
-    #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
     pub fn source(&self) -> &A {
         &self.source
     }

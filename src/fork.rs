@@ -7,17 +7,14 @@
 //! one locked. The child closes every listed file, including those of heaps
 //! that reset lazily, and resets its pools; the `sys` registry fences the old
 //! addresses off with `PROT_NONE`.
-//! Pool creation holds [`CREATE`], which `prepare` takes first, so a pool cannot
-//! appear (and map regions) between `prepare` and the fork.
 //!
 //! Forks that skip `pthread_atfork` (`_Fork`, raw `clone`/`clone3`) still do
 //! not get the regions, but they keep the `memfd_secret` files open until
 //! they exec (the files are `O_CLOEXEC`), and their pools are not reset.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(target_os = "linux", not(miri)))]
 use std::sync::{Mutex, MutexGuard, PoisonError};
-
-static CREATE: Mutex<()> = Mutex::new(());
 
 /// Bumped in every fork child. A heap whose regions belong to an older
 /// generation resets itself before its next use.
@@ -27,30 +24,68 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// Held while a pool is created and published.
-pub(crate) fn creating() -> MutexGuard<'static, ()> {
-    CREATE.lock().unwrap_or_else(PoisonError::into_inner)
+/// Every open memfd_secret file of a region. The fork handlers hold this lock
+/// across fork and the child closes them all, so a child never keeps the
+/// parent's secret files open, whether or not it ever touches the heap that
+/// owned them.
+#[cfg(all(target_os = "linux", not(miri)))]
+static MEMFDS: Mutex<Vec<libc::c_int>> = Mutex::new(Vec::new());
+
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) struct MemFds(MutexGuard<'static, Vec<libc::c_int>>);
+
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn memfds() -> MemFds {
+    MemFds(MEMFDS.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+impl MemFds {
+    /// Room to list one more file, so that listing it cannot fail.
+    pub(crate) fn reserve(&mut self) -> std::io::Result<()> {
+        self.0
+            .try_reserve(1)
+            .map_err(|_| std::io::ErrorKind::OutOfMemory.into())
+    }
+
+    pub(crate) fn push(&mut self, fd: libc::c_int) {
+        self.0.push(fd);
+    }
+
+    pub(crate) fn remove(&mut self, fd: libc::c_int) {
+        if let Some(i) = self.0.iter().position(|f| *f == fd) {
+            self.0.swap_remove(i);
+        }
+    }
+
+    /// Fork child: close every listed file. Their `Mapping`s forget them in
+    /// `reset_after_fork`.
+    fn close_all(&mut self) {
+        for fd in self.0.drain(..) {
+            // SAFETY: listed region files, owned by their `SecretFd`s, which
+            // never close them in the child.
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 
 #[cfg(all(unix, not(miri)))]
 mod imp {
-    use super::CREATE;
     use crate::Pool;
     use crate::reclaim::State;
     use crate::sys::{Registry, registry};
     use core::cell::Cell;
     use core::mem::ManuallyDrop;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{MutexGuard, Once, PoisonError};
+    use std::sync::{MutexGuard, Once};
 
     #[cfg(target_os = "linux")]
-    type MemFds = MutexGuard<'static, Vec<libc::c_int>>;
+    use super::MemFds;
     #[cfg(not(target_os = "linux"))]
     type MemFds = ();
 
     type Guards = (
-        MutexGuard<'static, ()>,
-        [Option<MutexGuard<'static, State<Pool>>>; 4],
+        [MutexGuard<'static, State<Pool>>; 4],
         MutexGuard<'static, Registry>,
         MemFds,
     );
@@ -72,46 +107,40 @@ mod imp {
     static REGISTERED: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn prepare() {
-        let create = CREATE.lock().unwrap_or_else(PoisonError::into_inner);
         // Always in POOLS order, so this cannot deadlock with another prepare.
-        let pools = core::array::from_fn(|i| crate::pools()[i].get().map(|p| p.lock()));
+        let pools = core::array::from_fn(|i| crate::POOLS[i].lock());
         // Then the registry: nothing takes a pool lock while holding it.
         let sys = registry();
         // Last: taken under any heap's lock or the registry, never the other way.
         #[cfg(target_os = "linux")]
-        let fds = crate::backing::memfds();
+        let fds = super::memfds();
         #[cfg(not(target_os = "linux"))]
         let fds = ();
-        HELD.set(ManuallyDrop::new(Some((create, pools, sys, fds))));
+        HELD.set(ManuallyDrop::new(Some((pools, sys, fds))));
     }
     extern "C" fn parent() {
         drop(take_held());
     }
     extern "C" fn child() {
         super::GENERATION.fetch_add(1, Ordering::AcqRel);
-        if let Some((create, pools, mut sys, fds)) = take_held() {
+        if let Some((pools, mut sys, fds)) = take_held() {
             // Every region's memfd_secret file, including those of heaps that
             // reset lazily: the child must not keep the parent's secrets open.
             #[cfg(target_os = "linux")]
             {
                 let mut fds = fds;
-                for fd in fds.drain(..) {
-                    // SAFETY: registered region files; their Mappings forget
-                    // them in reset_after_fork.
-                    unsafe { libc::close(fd) };
-                }
+                fds.close_all();
             }
             #[cfg(not(target_os = "linux"))]
             let () = fds;
             // Nobody reaches a pool's heap without its wrapper's lock, which
             // we hold, so its own lock is free.
-            for heap in pools.iter().flatten().filter_map(|g| g.inner.as_ref()) {
+            for heap in pools.iter().filter_map(|g| g.inner.as_ref()) {
                 heap.lock().reset_after_fork();
             }
             sys.reset_after_fork();
             drop(sys);
             drop(pools);
-            drop(create);
         }
     }
 

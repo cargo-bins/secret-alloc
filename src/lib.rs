@@ -48,7 +48,9 @@
 //!   `Box` types, whose `Debug` does, and `.to_vec()` or `.clone()` into a
 //!   std type copies the secret onto the ordinary heap.
 //! - Read secrets straight into secret memory with [`try_read_to_end`] or
-//!   [`try_read_exact`], not through a `Vec<u8>` or `String` first.
+//!   [`try_read_exact`], not through a `Vec<u8>` or `String` first, and
+//!   from an unbuffered reader (a `File`, a socket): `Stdin` and `BufReader`
+//!   keep a copy in their own buffer on the ordinary heap.
 //! - `Vec::push` and friends abort when an allocation fails, which is likely
 //!   with a small `RLIMIT_MEMLOCK`: use the `try_` helpers.
 //!
@@ -65,11 +67,18 @@
 //! - **fork:** pages are never inherited by a child, and `memfd_secret` files
 //!   are close-on-exec. Without the `fork` feature, a child must not use any
 //!   allocator from this crate (nor free or touch memory from before the
-//!   fork): it should only `exec` or `_exit`, and until it does it still holds
-//!   the parent's `memfd_secret` files. With the `fork` feature, `fork`
-//!   handlers close those files in the child, fence the old addresses off and
-//!   reset every heap, so the child can keep allocating; touching a secret
-//!   from before the fork still faults.
+//!   fork): it should only `exec` or `_exit` (as `std::process::Command`
+//!   does), and until it does it still holds the parent's `memfd_secret`
+//!   files. So a program that daemonizes must do so before its first secret,
+//!   or enable `fork`: otherwise the child's heaps can hand out blocks inside
+//!   its other mappings, silently.
+//!
+//!   With the `fork` feature, `fork` handlers close those files in the
+//!   child, fence the old addresses off and reset the process-wide pools, so
+//!   the child can keep allocating; a [`SecretHeap`] resets itself on its
+//!   next use there. Touching a secret from before the fork still faults. The
+//!   handlers do not take a `SecretHeap`'s lock: one in use by another thread
+//!   while the process forks hangs the child when it touches that heap.
 //!
 //! # Layers
 //!
@@ -80,12 +89,14 @@
 
 // Kani's pinned nightly predates the 1.100 stabilisation of `Allocator`.
 #![cfg_attr(kani, feature(allocator_api))]
+// Without `unstable`, parts of the layers are only used through the public
+// types; `--all-features` builds still catch real dead code.
+#![cfg_attr(not(feature = "unstable"), allow(dead_code))]
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use std::collections::TryReserveError;
-use std::sync::OnceLock;
 
 mod backing;
 mod contract;
@@ -100,18 +111,15 @@ mod reclaim;
 #[cfg(test)]
 mod refine;
 mod secret;
-#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod slice;
 #[cfg(test)]
 mod spec;
 #[cfg(feature = "unstable")]
 pub mod sys;
 #[cfg(not(feature = "unstable"))]
-#[allow(dead_code)]
 mod sys;
 #[cfg(test)]
 mod tests;
-#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod wrap;
 
 pub use backing::BackingKind;
@@ -385,16 +393,29 @@ impl<B: Backend> SecretHeap<B> {
 
 impl<B: Backend> SecretAlloc<B> {
     #[inline]
-    fn shared(&self) -> &'static Shared {
-        pool::<B>()
+    fn shared(&self) -> &'static GlobalPool {
+        &POOLS[B::INDEX]
     }
 }
 
 forward_allocator!(SecretHeap<B>);
 forward_allocator!(SecretAlloc<B>);
 
-/// One pool per backend, indexed by `Sealed::INDEX`.
-static POOLS: [OnceLock<Shared>; 4] = [const { OnceLock::new() }; 4];
+/// The heap behind [`SecretAlloc`], with fixed settings.
+pub(crate) type GlobalPool = Reclaim<Pool>;
+
+/// One pool per backend, indexed by `Sealed::INDEX`. They create their heaps
+/// lazily, so they can simply exist from the start.
+pub(crate) static POOLS: [GlobalPool; 4] = [
+    global_pool::<Auto>(),
+    global_pool::<MemfdSecret>(),
+    global_pool::<Mlocked>(),
+    global_pool::<Plain>(),
+];
+
+const fn global_pool<B: Backend>() -> GlobalPool {
+    Reclaim::new(|| Pool::from_parts(&HeapConfig::default(), B::KINDS, B::DEFAULT_MIN))
+}
 
 mod sealed {
     pub trait Sealed {
@@ -413,39 +434,15 @@ pub trait Backend: sealed::Sealed + Copy + Default + Send + Sync + 'static {
     /// Weakest backing the process-wide pool's current memory uses (`None`
     /// while it has none).
     fn backing_kind() -> Option<BackingKind> {
-        POOLS[Self::INDEX].get()?.inspect(|p| p?.backing_kind())
+        POOLS[Self::INDEX].inspect(|p| p?.backing_kind())
     }
 
     /// Counters of the process-wide pool's current memory.
     fn stats() -> PoolStats {
         POOLS[Self::INDEX]
-            .get()
-            .and_then(|p| p.inspect(|p| p.map(SizeClass::stats)))
+            .inspect(|p| p.map(SizeClass::stats))
             .unwrap_or_default()
     }
-}
-
-#[inline]
-fn pool<B: Backend>() -> &'static Shared {
-    match POOLS[B::INDEX].get() {
-        Some(p) => p,
-        None => new_pool::<B>(),
-    }
-}
-
-/// Create and publish `B`'s pool (if nobody did yet), under the fork
-/// handlers' creation lock so that a fork never sees a half-created pool.
-#[cold]
-fn new_pool<B: Backend>() -> &'static Shared {
-    #[cfg(feature = "fork")]
-    let _creating = fork::creating();
-    POOLS[B::INDEX].get_or_init(|| shared::<B>(HeapConfig::default()))
-}
-
-/// The process-wide pools, for the fork handlers.
-#[cfg(all(feature = "fork", unix, not(miri)))]
-pub(crate) fn pools() -> &'static [OnceLock<Shared>; 4] {
-    &POOLS
 }
 
 macro_rules! backends {

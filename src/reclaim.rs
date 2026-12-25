@@ -80,7 +80,6 @@ pub(crate) struct State<A> {
 }
 
 impl<A, F> Reclaim<A, F> {
-    #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
     pub const fn new(make: F) -> Self {
         Self::with_pinned(make, false)
     }
@@ -118,25 +117,25 @@ impl<A: Idle> State<A> {
 impl<A: Idle, F: Fn() -> A> Reclaim<A, F> {
     /// Create the allocator if there is none and run `f` on it. If `f`
     /// succeeds, keep the allocator from then on, even when it is idle.
-    #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
     pub fn pin<R, E>(&self, f: impl FnOnce(&A) -> Result<R, E>) -> Result<R, E> {
-        let mut s = self.lock();
-        let r = f(s.inner.get_or_insert_with(&self.make));
-        match r {
-            Ok(_) => s.pinned = true,
-            Err(_) => s.release_if_idle(),
-        }
-        r
+        self.create_and(f, true)
     }
 
-    /// Create the allocator if there is none and run `f` on it. If `f`
-    /// fails, an idle allocator is dropped again; otherwise it stays until a
-    /// free leaves it idle.
+    /// Create the allocator if there is none and run `f` on it. One that was
+    /// created for this call is dropped again if `f` fails; otherwise it stays
+    /// until a free leaves it idle.
     pub(crate) fn with_created<R, E>(&self, f: impl FnOnce(&A) -> Result<R, E>) -> Result<R, E> {
+        self.create_and(f, false)
+    }
+
+    fn create_and<R, E>(&self, f: impl FnOnce(&A) -> Result<R, E>, pin: bool) -> Result<R, E> {
         let mut s = self.lock();
+        let created = s.inner.is_none();
         let r = f(s.inner.get_or_insert_with(&self.make));
-        if r.is_err() {
-            s.release_if_idle();
+        match r {
+            Ok(_) => s.pinned |= pin,
+            Err(_) if created => s.release_if_idle(),
+            Err(_) => {}
         }
         r
     }
@@ -149,13 +148,7 @@ impl<A: Idle, F: Fn() -> A> Reclaim<A, F> {
         if layout.size() == 0 {
             return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
         }
-        let mut s = self.lock();
-        let r = f(s.inner.get_or_insert_with(&self.make));
-        if r.is_err() {
-            // Do not keep a fresh allocator that could not serve anything.
-            s.release_if_idle();
-        }
-        r
+        self.with_created(f)
     }
 
     /// A call on a live block: there must be an allocator.

@@ -9,15 +9,17 @@ Pages are kept out of swap (and on Linux out of the kernel's direct map, with `m
 ```rust
 use secret_alloc::{Secret, SecretAlloc, SecretBytes, try_read_to_end};
 
+// Unbuffered: `Stdin` and `BufReader` keep a copy in their own buffer.
+let mut file = std::fs::File::open("key.bin")?;
 let mut key: Secret<SecretBytes> = Secret::new(Vec::new_in(SecretAlloc::new()));
-try_read_to_end(&mut std::io::stdin(), key.expose_mut())?;
+try_read_to_end(&mut file, key.expose_mut())?;
 println!("{key:?}"); // Secret([REDACTED])
 ```
 
 - `SecretAlloc<B>`: a zero-sized handle (like `Global`) to a process-wide pool per backend (`Auto`, `MemfdSecret`, `Mlocked`, `Plain`) with fixed settings. Libraries should use `SecretAlloc<Auto>` and leave configuration to the application.
 - `SecretHeap<B>`: a heap the application owns and configures (`HeapConfig`); allocate from `&heap`. There is no global configuration.
 - `Secret<T>`: keeps a value out of `Debug` output; read it with `expose`.
-- `try_read_to_end`, `try_read_exact`, `try_vec_with_capacity`, `TryVecExt`, `try_box_in`: fail instead of aborting when secret memory runs out (likely, with a small `RLIMIT_MEMLOCK`).
+- `try_read_to_end`, `try_read_exact`, `try_vec_with_capacity`, `TryVecExt`, `try_box_in`: fail instead of aborting when secret memory runs out (likely, with a small `RLIMIT_MEMLOCK`). Read from an unbuffered source (a `File`, a socket): `Stdin` and `BufReader` leave a copy in their own buffer on the ordinary heap.
 
 ## Choosing settings
 
@@ -36,9 +38,9 @@ Heaps create their memory on the first allocation and give it back when their la
 
 ## fork
 
-Without the `fork` feature, a fork child must not use any allocator from this crate, nor free memory from before the fork: it should only `exec` or `_exit`. Until then it still holds the parent's `memfd_secret` file descriptors (they are close-on-exec). That covers `std::process::Command`.
+Without the `fork` feature, a fork child must not use any allocator from this crate, nor free memory from before the fork: it should only `exec` or `_exit`. Until then it still holds the parent's `memfd_secret` file descriptors (they are close-on-exec). That covers `std::process::Command`. It rules out daemonizing (forking and carrying on in the child) after the first secret was allocated: the child's other mappings can land where the parent's secret memory was, and the heaps would hand out blocks inside them, silently. A program that daemonizes must do so before its first secret, or enable `fork`.
 
-With the `fork` feature, `pthread_atfork` handlers close those files in the child, fence the old addresses off with `PROT_NONE`, and reset every heap, so the child can keep allocating. Touching a secret from before the fork still faults.
+With the `fork` feature, `pthread_atfork` handlers close those files in the child, fence the old addresses off with `PROT_NONE`, and reset the process-wide pools, so the child can keep allocating; a `SecretHeap` resets itself on its next use there. Touching a secret from before the fork still faults. The handlers do not take a `SecretHeap`'s lock: if another thread is using one while the process forks, the child hangs on it as soon as it touches that heap. Fork only while no other thread uses a `SecretHeap`, or use `SecretAlloc` in programs that fork.
 
 ## Layers
 

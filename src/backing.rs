@@ -50,18 +50,25 @@ pub(crate) fn page_size() -> usize {
     imp::page_size()
 }
 
-/// Every open memfd_secret file of a region. The fork handlers hold this lock
-/// across fork and the child closes them all, so a child never keeps the
-/// parent's secret files open, whether or not it ever touches the heap that
-/// owned them.
+/// The list of open `memfd_secret` files that the fork handlers close in the
+/// child (`fork` feature); without the feature, nothing is listed.
 #[cfg(all(target_os = "linux", not(miri), feature = "fork"))]
-pub(crate) static MEMFDS: std::sync::Mutex<Vec<libc::c_int>> = std::sync::Mutex::new(Vec::new());
+use crate::fork::memfds;
+#[cfg(all(target_os = "linux", not(miri), not(feature = "fork")))]
+fn memfds() -> NoList {
+    NoList
+}
 
-#[cfg(all(target_os = "linux", not(miri), feature = "fork"))]
-pub(crate) fn memfds() -> std::sync::MutexGuard<'static, Vec<libc::c_int>> {
-    MEMFDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+#[cfg(all(target_os = "linux", not(miri), not(feature = "fork")))]
+struct NoList;
+
+#[cfg(all(target_os = "linux", not(miri), not(feature = "fork")))]
+impl NoList {
+    fn reserve(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn push(&mut self, _: libc::c_int) {}
+    fn remove(&mut self, _: libc::c_int) {}
 }
 
 impl Mapping {
@@ -192,17 +199,13 @@ mod imp {
 
     #[cfg(target_os = "linux")]
     impl SecretFd {
-        /// With the `fork` feature, created under the [`memfds`] lock, which
-        /// the fork handlers take: a fork from another thread happens either
-        /// before the file exists or after it is listed (and the child closes
-        /// it).
+        /// Created under the `memfds` lock, which the fork handlers take: a
+        /// fork from another thread happens either before the file exists or
+        /// after it is listed (and the child closes it).
         fn create(size: usize) -> io::Result<Self> {
-            #[cfg(feature = "fork")]
             let mut fds = memfds();
-            #[cfg(feature = "fork")]
-            fds.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            fds.reserve()?;
             let raw = memfd_secret(size)?.into_raw_fd();
-            #[cfg(feature = "fork")]
             fds.push(raw);
             Ok(SecretFd(raw))
         }
@@ -211,12 +214,8 @@ mod imp {
     #[cfg(target_os = "linux")]
     impl Drop for SecretFd {
         fn drop(&mut self) {
-            #[cfg(feature = "fork")]
             let mut fds = memfds();
-            #[cfg(feature = "fork")]
-            if let Some(i) = fds.iter().position(|f| *f == self.0) {
-                fds.swap_remove(i);
-            }
+            fds.remove(self.0);
             // Close before unlocking: a fork in between would inherit an
             // unlisted file (hence a raw fd, not an OwnedFd closed after this).
             // SAFETY: owned by this value.
@@ -386,23 +385,24 @@ mod imp {
         let zero = dev_zero()?;
         // Older kernels fail with EAGAIN here when RLIMIT_MEMLOCK would be exceeded.
         let prot = PROT_READ | PROT_WRITE;
-        // Until DONTFORK is set, hold the lock the fork handlers take, so that
-        // a fork from another thread never gets a shared view of the file.
-        #[cfg(feature = "fork")]
-        let fds = memfds();
-        let tmp = check(unsafe { libc::mmap(null_mut(), add, prot, MAP_SHARED, fd, off) })?;
+        let tmp = {
+            // Until DONTFORK is set, hold the lock the fork handlers take, so
+            // that a fork from another thread never gets a shared view of the
+            // file.
+            let _fds = memfds();
+            let tmp = check(unsafe { libc::mmap(null_mut(), add, prot, MAP_SHARED, fd, off) })?;
+            // DONTFORK/DONTDUMP move with the mapping on mremap.
+            if let Err(e) = unsafe { no_dump_no_fork(tmp, add) } {
+                unsafe { libc::munmap(tmp.cast(), add) };
+                return Err(e);
+            }
+            tmp
+        };
         // Pages a failed prefault did fault in stay in the file (zero) and are
         // reused by the next attempt at this offset.
         let undo_tmp = || unsafe {
             libc::munmap(tmp.cast(), add);
         };
-        // DONTFORK/DONTDUMP move with the mapping on mremap.
-        if let Err(e) = unsafe { no_dump_no_fork(tmp, add) } {
-            undo_tmp();
-            return Err(e);
-        }
-        #[cfg(feature = "fork")]
-        drop(fds);
         if let Err(e) = unsafe { prefault(zero.as_raw_fd(), tmp, add) } {
             undo_tmp();
             return Err(e);
