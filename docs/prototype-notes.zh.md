@@ -114,3 +114,12 @@ mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性
 - 新增 `Secret<T>`（`Debug` 输出 `Secret([REDACTED])`，没有 `Deref`/`Display`，用 `expose` 读；`Secret<Vec<u8, A>>::expose_str`），和读取 helper `try_read_to_end`/`try_read_exact`（直接读进 secret 内存，分配失败返回 `ErrorKind::OutOfMemory` 而不是 abort）。
 - README 加了用法示例、设置建议（桌面用默认，服务器用 `keep_memory` + `reserve`）和限制：memfd_secret 页不能被内核 pin（`O_DIRECT`、io_uring 注册缓冲区、`vmsplice` 返回 `EFAULT`），7.3 起按用户计入 `RLIMIT_MEMLOCK`。
 - CI 跑默认、`--features fork`、`--all-features` 三种组合。
+
+#### review 6505707460 后
+
+- 进程级池改成 `static POOLS: [Reclaim<Pool>; 4]` 常量（`Reclaim` 本来就是懒创建），去掉 `OnceLock`、`new_pool` 和 fork 的 `CREATE` 锁。
+- `try_read_to_end` 只把新增的空间清零一次（之前每次读都清零整个剩余容量，大 reserve 时是平方复杂度）；文档写明预留时要多留一个字节，长度已知时用 `try_read_exact`。
+- 一次失败的分配或 `reserve` 不再丢掉之前 `reserve` 映射的内存（只释放这次调用新建的 heap）。
+- README 示例改用无缓冲的 `File`：`Stdin`、`BufReader` 会在普通堆上的缓冲区里留一份副本。
+- fork 文档：没开 `fork` 时不能在分配 secret 之后 daemonize（子进程的其它映射会落到原来的位置，heap 会在里面分配块，没有任何报错）；开了 `fork` 时 `SecretHeap` 的锁不在 fork 处理里，另一个线程正在用它时 fork，子进程会卡住。
+- memfd 列表移到 `fork.rs`（`MemFds` guard 类型，没开 feature 时是空实现）；需要 `fork` 的测试集中到一个 `mod fork`；新增默认构建下 `Command` 子进程拿不到 secretmem fd 的测试。

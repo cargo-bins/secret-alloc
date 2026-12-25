@@ -350,6 +350,13 @@ fn read_helpers_fill_secret_memory() {
     assert_eq!(&v[..2], b"ab");
     assert_eq!(&v[2..], &data[..]);
 
+    // One byte of room past the data: no growth just to see the end.
+    let mut v = try_vec_with_capacity(101, &pool).unwrap();
+    let cap = v.capacity();
+    let mut r: &[u8] = &data;
+    assert_eq!(try_read_to_end(&mut r, &mut v).unwrap(), 100);
+    assert_eq!((&v[..], v.capacity()), (&data[..], cap));
+
     let mut r = Trickle {
         data: &data,
         interrupt: false,
@@ -802,11 +809,7 @@ mod unix {
 
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux {
-    #[cfg(feature = "fork")]
-    use super::unix::{exit_code, in_child};
     use super::*;
-    #[cfg(feature = "fork")]
-    use std::sync::atomic::Ordering;
 
     /// Kernels before 6.5 (or with `secretmem.enable=0`, or under seccomp) have no memfd_secret.
     fn memfd_secret_available() -> bool {
@@ -876,6 +879,29 @@ mod linux {
         assert_eq!(only(Auto::KINDS, strict), (false, None));
     }
 
+    /// The default build's promise for `fork` + `exec` (as in
+    /// `std::process::Command`): the program run gets no `memfd_secret` file.
+    #[test]
+    fn exec_child_gets_no_memfd_secret_file() {
+        let pool = pool_new(
+            HeapConfig::default(),
+            MemfdSecret::KINDS,
+            BackingKind::MemfdSecret,
+        );
+        let Ok(mut v) = try_vec_with_capacity::<u8, _>(64, &pool) else {
+            return; // memfd_secret unavailable or refused
+        };
+        v.extend_from_slice(b"test pattern, not a secret");
+        let out = std::process::Command::new("sh")
+            .args(["-c", "ls -l /proc/$$/fd"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let fds = String::from_utf8_lossy(&out.stdout);
+        assert!(!fds.is_empty());
+        assert!(!fds.contains("secretmem"), "{fds}");
+    }
+
     #[test]
     fn global_pools_are_separate_per_backend() {
         if !memfd_secret_available() {
@@ -902,134 +928,6 @@ mod linux {
         drop(v);
     }
 
-    /// Real RLIMIT_MEMLOCK exhaustion. Older kernels refuse the mmap (EAGAIN);
-    /// newer ones (7.3+, backports) charge pages per user at first touch and
-    /// SIGBUS past the limit, which the prefault turns into a failed mapping.
-    /// Either way: allocations fail or fall back, and nothing gets SIGBUS.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn memlock_exhaustion_never_sigbus() {
-        if !memfd_secret_available() {
-            return;
-        }
-        let st = in_child(|| unsafe {
-            // As root, become nobody: a fresh per-user budget, and no CAP_IPC_LOCK
-            // (older kernels let it bypass the limit).
-            let fresh_user = libc::geteuid() == 0;
-            if fresh_user && libc::setresuid(65534, 65534, 65534) != 0 {
-                return 10;
-            }
-            let lim = libc::rlimit {
-                rlim_cur: 64 * 1024,
-                rlim_max: 64 * 1024,
-            };
-            if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
-                return 11;
-            }
-            let chunk = HeapConfig {
-                chunk_bytes: Some(16 * 1024),
-                ..Default::default()
-            };
-            let fill = |v: &mut Vec<u8, &Pool>| v.resize(v.capacity(), PATTERN);
-
-            // memfd_secret only: at most 64 KiB worth, committed 16 KiB at a time
-            // into one contiguous region (3-page blocks pack: five fit), then
-            // Err (never SIGBUS). With a fresh user budget, exactly five fit; as
-            // an ordinary user, other processes may already hold part of it.
-            let pool = pool_new(chunk.clone(), MemfdSecret::KINDS, BackingKind::MemfdSecret);
-            let mut held = Vec::new();
-            for _ in 0..16 {
-                match try_vec_with_capacity::<u8, _>(12 * 1024, &pool) {
-                    Ok(mut v) => {
-                        fill(&mut v);
-                        held.push(v);
-                    }
-                    Err(_) => break,
-                }
-            }
-            if held.len() > 5 || (fresh_user && held.len() != 5) {
-                return 12;
-            }
-            drop(held);
-            drop(pool);
-
-            // Auto down to Plain: everything succeeds and is writable.
-            let pool = auto(HeapConfig {
-                min_backing: Some(BackingKind::Plain),
-                ..chunk
-            });
-            let mut held = Vec::new();
-            for _ in 0..16 {
-                let Ok(mut v) = try_vec_with_capacity::<u8, _>(12 * 1024, &pool) else {
-                    return 13;
-                };
-                fill(&mut v);
-                held.push(v);
-            }
-            if pool.lock().backing_kind() != Some(BackingKind::Plain) {
-                return 14;
-            }
-            0
-        });
-        assert_eq!(exit_code(st), 0);
-    }
-
-    /// Child: pool is reset, inherited pointers fault, freeing them is a no-op,
-    /// new allocations work. Parent: data intact.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn fork_resets_pool_and_fences_parent_memory() {
-        let mut v: SecretBytes = Vec::with_capacity_in(64, SecretAlloc::new());
-        v.extend_from_slice(b"not a real secret, test pattern");
-        let addr = v.as_ptr().addr();
-        let st = in_child(|| {
-            let s = Auto::stats();
-            if s.regions != 0 || s.dead_bytes == 0 {
-                return 20;
-            }
-            // No Default for Vec<T, A>, so no mem::take. Dropping inherited memory is a no-op.
-            let w = std::mem::replace(&mut v, Vec::new_in(SecretAlloc::new()));
-            drop(w);
-            if Auto::stats().foreign_frees != 0 {
-                return 21;
-            }
-            let mut n: SecretBytes = Vec::new_in(SecretAlloc::new());
-            n.extend_from_slice(b"child");
-            if n.as_ptr().addr() == addr {
-                return 22; // fenced address must not be reused
-            }
-            // The old range must be held by a PROT_NONE placeholder, not just a hole.
-            if maps_perms(addr).as_deref() != Some("---p") {
-                return 24;
-            }
-            // Must SIGSEGV: the range is PROT_NONE now. Fault in a grandchild,
-            // so that a crash anywhere above cannot pass for this one. This also
-            // runs the reset path a second time (fork of a fork child).
-            let gc = in_child(|| {
-                // Second reset: the child's own region is fenced as well.
-                let (s, child_addr) = (Auto::stats(), n.as_ptr().addr());
-                if s.regions != 0 || maps_perms(child_addr).as_deref() != Some("---p") {
-                    return 26;
-                }
-                unsafe { core::ptr::read_volatile(addr as *const u8) };
-                23
-            });
-            if !(libc::WIFSIGNALED(gc) && libc::WTERMSIG(gc) == libc::SIGSEGV) {
-                // Pass the grandchild's own code through (e.g. 26) so the failure says which.
-                return if libc::WIFEXITED(gc) {
-                    libc::WEXITSTATUS(gc)
-                } else {
-                    25
-                };
-            }
-            0
-        });
-        assert_eq!(exit_code(st), 0);
-        assert_eq!(&v[..], b"not a real secret, test pattern");
-    }
-
     #[test]
     fn sys_best_prefers_memfd_secret() {
         use crate::sys;
@@ -1048,248 +946,6 @@ mod linux {
         // No check that `p` is unregistered now: another test's mapping may
         // take the address as soon as it is unmapped.
         unsafe { sys::Best.deallocate(p, l) };
-    }
-
-    /// A sys allocation from before fork is fenced in the child, and freeing it
-    /// there is a no-op.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn sys_allocations_are_fenced_after_fork() {
-        use crate::sys;
-        let l = Layout::from_size_align(64, 8).unwrap();
-        let p = sys::Plain.allocate(l).unwrap().cast::<u8>();
-        unsafe { p.as_ptr().write_bytes(PATTERN, 64) };
-        let addr = p.addr().get();
-        let st = in_child(|| {
-            if sys::backing_of(p).is_some() {
-                return 30;
-            }
-            unsafe { sys::Plain.deallocate(p, l) };
-            if maps_perms(addr).as_deref() != Some("---p") {
-                return 31;
-            }
-            0
-        });
-        assert_eq!(exit_code(st), 0);
-        assert!(
-            unsafe { core::slice::from_raw_parts(p.as_ptr(), 64) }
-                .iter()
-                .all(|b| *b == PATTERN)
-        );
-        unsafe { sys::Plain.deallocate(p, l) };
-    }
-
-    /// A heap that is not one of the process-wide pools resets itself on its
-    /// first use in a fork child.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn user_heaps_reset_lazily_after_fork() {
-        let heap = SizeClass::new_in(sys::Plain);
-        let l = Layout::from_size_align(64, 8).unwrap();
-        let p = heap.allocate(l).unwrap().cast::<u8>();
-        unsafe { p.as_ptr().write_bytes(PATTERN, 64) };
-        let addr = p.addr().get();
-        let st = in_child(|| {
-            unsafe { heap.deallocate(p, l) };
-            let s = heap.stats();
-            if s.regions != 0 || s.dead_bytes == 0 || s.foreign_frees != 0 {
-                return 40;
-            }
-            if maps_perms(addr).as_deref() != Some("---p") {
-                return 41;
-            }
-            let q = heap.allocate(l).unwrap();
-            if q.cast::<u8>().addr().get() == addr {
-                return 42;
-            }
-            0
-        });
-        assert_eq!(exit_code(st), 0);
-        assert!(
-            unsafe { core::slice::from_raw_parts(p.as_ptr(), 64) }
-                .iter()
-                .all(|b| *b == PATTERN)
-        );
-        unsafe { heap.deallocate(p, l) };
-    }
-
-    /// Dropping a heap in a fork child before using it must not give the
-    /// parent's (uninherited) chunks back: they are fenced off, and must stay
-    /// so.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn dropping_a_heap_in_a_fork_child_keeps_the_fence() {
-        let heap = SizeClass::new_in(sys::Plain);
-        let l = Layout::from_size_align(64, 8).unwrap();
-        let p = heap.allocate(l).unwrap().cast::<u8>();
-        let addr = p.addr().get();
-        let st = in_child(|| {
-            if maps_perms(addr).as_deref() != Some("---p") {
-                return 60;
-            }
-            drop(heap);
-            if maps_perms(addr).as_deref() != Some("---p") {
-                return 61;
-            }
-            0
-        });
-        assert_eq!(exit_code(st), 0);
-    }
-
-    /// A heap over ordinary memory keeps it in a fork child: blocks from
-    /// before the fork stay usable and are freed (and wiped) normally there.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn heap_over_global_keeps_its_memory_in_a_fork_child() {
-        let heap = SizeClass::new_in(std::alloc::Global);
-        let mut v: Vec<u8, _> = Vec::new_in(&heap);
-        v.extend_from_slice(b"test pattern, not a secret");
-        let before = heap.stats();
-        let st = in_child(|| {
-            if heap.stats() != before || v[..4] != *b"test" {
-                return 62;
-            }
-            v.resize(4096, PATTERN);
-            drop(v);
-            if !heap.lock().all_free_memory_zero() || heap.stats().regions == 0 {
-                return 63;
-            }
-            0
-        });
-        assert_eq!(exit_code(st), 0);
-    }
-
-    /// Number of open `memfd_secret` files.
-    #[cfg(feature = "fork")]
-    fn secret_fds() -> usize {
-        std::fs::read_dir("/proc/self/fd")
-            .unwrap()
-            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
-            .filter(|t| t.to_string_lossy().contains("secretmem"))
-            .count()
-    }
-
-    /// A fork child's pool forgets the parent's blocks, so once the child
-    /// frees its own secrets it holds no `memfd_secret` file, even though the
-    /// parent's blocks are never freed there.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn fork_child_releases_its_own_memfd() {
-        if !memfd_secret_available() {
-            return;
-        }
-        let parent: SecretBytes<MemfdSecret> = match try_bytes_from(b"test pattern") {
-            Ok(v) => v,
-            Err(_) => return eprintln!("memfd_secret mapping refused, skipping"),
-        };
-        let st = in_child(|| {
-            let mine: SecretBytes<MemfdSecret> = match try_bytes_from(b"test pattern") {
-                Ok(v) => v,
-                Err(_) => return 0,
-            };
-            if secret_fds() == 0 {
-                return 80;
-            }
-            drop(mine);
-            secret_fds() as i32
-        });
-        assert_eq!(exit_code(st), 0);
-        drop(parent);
-    }
-
-    /// A fork child closes every region's `memfd_secret` file right away,
-    /// including those of a heap it never touches.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn fork_child_closes_heap_memfds() {
-        if !memfd_secret_available() {
-            return;
-        }
-        let heap = SizeClass::new_in(sys::MemfdSecret);
-        let l = Layout::from_size_align(64, 8).unwrap();
-        let Ok(p) = heap.allocate(l) else {
-            eprintln!("memfd_secret mapping refused (RLIMIT_MEMLOCK?), skipping");
-            return;
-        };
-        assert!(secret_fds() > 0);
-        let st = in_child(|| secret_fds() as i32);
-        assert_eq!(exit_code(st), 0);
-        unsafe { heap.deallocate(p.cast(), l) };
-    }
-
-    /// Stress test for the windows between the `sys` allocators creating or
-    /// mapping memory and the fork handlers seeing it. One thread keeps
-    /// creating `memfd_secret` heaps and another keeps allocating `mlock`ed
-    /// blocks while this one forks: no child may hold a `memfd_secret` file
-    /// or mapping, or a writable copy of an `mlock`ed block. The memfd mapping
-    /// window is hit about once in 30000 forks. About 8 s in release; run with
-    /// `--ignored`.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    #[ignore]
-    fn fork_never_races_memfd_creation_or_mapping() {
-        use std::sync::atomic::AtomicBool;
-        /// Not a size any other mapping in the test process has.
-        const MLOCK_BYTES: usize = 272 * 1024;
-        static STOP: AtomicBool = AtomicBool::new(false);
-        let memfd = memfd_secret_available().then(|| {
-            std::thread::spawn(|| {
-                let l = Layout::from_size_align(64, 8).unwrap();
-                while !STOP.load(Ordering::Relaxed) {
-                    let heap = SizeClass::with_config(
-                        sys::MemfdSecret,
-                        SizeClassConfig {
-                            region_bytes: Some(1 << 16),
-                            ..Default::default()
-                        },
-                    );
-                    if let Ok(p) = heap.allocate(l) {
-                        unsafe { heap.deallocate(p.cast(), l) };
-                    }
-                }
-            })
-        });
-        let mlock = std::thread::spawn(|| {
-            let l = Layout::from_size_align(MLOCK_BYTES, 8).unwrap();
-            while !STOP.load(Ordering::Relaxed) {
-                if let Ok(p) = sys::Mlock.allocate(l) {
-                    unsafe { sys::Mlock.deallocate(p.cast(), l) };
-                }
-            }
-        });
-        let (mut leaked, mut copied) = (0, 0);
-        for _ in 0..10_000 {
-            let st = in_child(|| {
-                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-                let secret = secret_fds() + maps.matches("secretmem").count();
-                let copy = maps.lines().any(|l| {
-                    let mut it = l.split_whitespace();
-                    let (range, perms) = (it.next().unwrap(), it.next().unwrap());
-                    let (a, b) = range.split_once('-').unwrap();
-                    let len = usize::from_str_radix(b, 16).unwrap()
-                        - usize::from_str_radix(a, 16).unwrap();
-                    perms.starts_with("rw") && len == MLOCK_BYTES
-                });
-                (secret.min(1) + 2 * copy as usize) as i32
-            });
-            let c = exit_code(st);
-            leaked += (c & 1 != 0) as usize;
-            copied += (c & 2 != 0) as usize;
-        }
-        STOP.store(true, Ordering::Relaxed);
-        if let Some(t) = memfd {
-            t.join().unwrap();
-        }
-        mlock.join().unwrap();
-        assert_eq!(leaked, 0, "children with a secretmem file or mapping");
-        assert_eq!(copied, 0, "children with a copy of an mlocked block");
     }
 
     /// A `memfd_secret` region grows in place: each extension maps the next
@@ -1351,70 +1007,6 @@ mod linux {
         })
     }
 
-    /// `VmFlags` of the mapping that holds `addr`, from `/proc/self/smaps`.
-    #[cfg(feature = "fork")]
-    fn vm_flags(addr: usize) -> Option<String> {
-        let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
-        let mut inside = false;
-        for l in smaps.lines() {
-            if let Some(flags) = l.strip_prefix("VmFlags:") {
-                if inside {
-                    return Some(flags.trim().to_owned());
-                }
-            } else if let Some((range, _)) = l.split_once(' ')
-                && let Some((s, e)) = range.split_once('-')
-                && let (Ok(s), Ok(e)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
-            {
-                inside = s <= addr && addr < e;
-            }
-        }
-        None
-    }
-
-    /// A failed in-place grow leaves the rest of the reservation as it was:
-    /// `PROT_NONE` and inherited by fork children (no `dc`), not a hole.
-    // The child allocates: needs the `fork` feature.
-    #[cfg(feature = "fork")]
-    #[test]
-    fn failed_mlock_grow_keeps_the_placeholder_inherited() {
-        let st = in_child(|| unsafe {
-            // A tiny mlock budget, without CAP_IPC_LOCK (which ignores it).
-            let lim = libc::rlimit {
-                rlim_cur: 64 << 10,
-                rlim_max: 64 << 10,
-            };
-            if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
-                return 70;
-            }
-            if libc::geteuid() == 0 && (libc::setgid(65534) != 0 || libc::setuid(65534) != 0) {
-                return 71;
-            }
-            let pg = crate::backing::page_size();
-            let Ok(p) =
-                sys::Mlock.allocate_growable(Layout::from_size_align(pg, pg).unwrap(), 4 << 20)
-            else {
-                return 72;
-            };
-            let (ptr, len) = (p.cast::<u8>(), p.len());
-            let old = Layout::from_size_align(len, pg).unwrap();
-            let new = Layout::from_size_align(1 << 20, pg).unwrap();
-            if sys::Mlock.grow_in_place(ptr, old, new).is_ok() {
-                return 73;
-            }
-            let tail = ptr.addr().get() + len;
-            if maps_perms(tail).as_deref() != Some("---p") {
-                return 74;
-            }
-            match vm_flags(tail) {
-                Some(f) if !f.split(' ').any(|f| f == "dc") => {}
-                _ => return 75,
-            }
-            sys::Mlock.deallocate(ptr, old);
-            0
-        });
-        assert_eq!(exit_code(st), 0);
-    }
-
     #[test]
     fn guard_pages_surround_regions() {
         let pg = plain().lock().page_size();
@@ -1444,6 +1036,427 @@ mod linux {
                 assert_eq!(maps_perms(start - 1).as_deref(), Some("---p"));
                 assert_eq!(maps_perms(end).as_deref(), Some("---p"));
             }
+        }
+    }
+
+    /// Tests whose fork child allocates: they need the `fork` feature.
+    #[cfg(feature = "fork")]
+    mod fork {
+        use super::super::unix::{exit_code, in_child};
+        use super::*;
+        use std::sync::atomic::Ordering;
+
+        /// Real RLIMIT_MEMLOCK exhaustion. Older kernels refuse the mmap (EAGAIN);
+        /// newer ones (7.3+, backports) charge pages per user at first touch and
+        /// SIGBUS past the limit, which the prefault turns into a failed mapping.
+        /// Either way: allocations fail or fall back, and nothing gets SIGBUS.
+        #[test]
+        fn memlock_exhaustion_never_sigbus() {
+            if !memfd_secret_available() {
+                return;
+            }
+            let st = in_child(|| unsafe {
+                // As root, become nobody: a fresh per-user budget, and no CAP_IPC_LOCK
+                // (older kernels let it bypass the limit).
+                let fresh_user = libc::geteuid() == 0;
+                if fresh_user && libc::setresuid(65534, 65534, 65534) != 0 {
+                    return 10;
+                }
+                let lim = libc::rlimit {
+                    rlim_cur: 64 * 1024,
+                    rlim_max: 64 * 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
+                    return 11;
+                }
+                let chunk = HeapConfig {
+                    chunk_bytes: Some(16 * 1024),
+                    ..Default::default()
+                };
+                let fill = |v: &mut Vec<u8, &Pool>| v.resize(v.capacity(), PATTERN);
+
+                // memfd_secret only: at most 64 KiB worth, committed 16 KiB at a time
+                // into one contiguous region (3-page blocks pack: five fit), then
+                // Err (never SIGBUS). With a fresh user budget, exactly five fit; as
+                // an ordinary user, other processes may already hold part of it.
+                let pool = pool_new(chunk.clone(), MemfdSecret::KINDS, BackingKind::MemfdSecret);
+                let mut held = Vec::new();
+                for _ in 0..16 {
+                    match try_vec_with_capacity::<u8, _>(12 * 1024, &pool) {
+                        Ok(mut v) => {
+                            fill(&mut v);
+                            held.push(v);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if held.len() > 5 || (fresh_user && held.len() != 5) {
+                    return 12;
+                }
+                drop(held);
+                drop(pool);
+
+                // Auto down to Plain: everything succeeds and is writable.
+                let pool = auto(HeapConfig {
+                    min_backing: Some(BackingKind::Plain),
+                    ..chunk
+                });
+                let mut held = Vec::new();
+                for _ in 0..16 {
+                    let Ok(mut v) = try_vec_with_capacity::<u8, _>(12 * 1024, &pool) else {
+                        return 13;
+                    };
+                    fill(&mut v);
+                    held.push(v);
+                }
+                if pool.lock().backing_kind() != Some(BackingKind::Plain) {
+                    return 14;
+                }
+                0
+            });
+            assert_eq!(exit_code(st), 0);
+        }
+
+        /// Child: pool is reset, inherited pointers fault, freeing them is a no-op,
+        /// new allocations work. Parent: data intact.
+        #[test]
+        fn fork_resets_pool_and_fences_parent_memory() {
+            let mut v: SecretBytes = Vec::with_capacity_in(64, SecretAlloc::new());
+            v.extend_from_slice(b"not a real secret, test pattern");
+            let addr = v.as_ptr().addr();
+            let st = in_child(|| {
+                let s = Auto::stats();
+                if s.regions != 0 || s.dead_bytes == 0 {
+                    return 20;
+                }
+                // No Default for Vec<T, A>, so no mem::take. Dropping inherited memory is a no-op.
+                let w = std::mem::replace(&mut v, Vec::new_in(SecretAlloc::new()));
+                drop(w);
+                if Auto::stats().foreign_frees != 0 {
+                    return 21;
+                }
+                let mut n: SecretBytes = Vec::new_in(SecretAlloc::new());
+                n.extend_from_slice(b"child");
+                if n.as_ptr().addr() == addr {
+                    return 22; // fenced address must not be reused
+                }
+                // The old range must be held by a PROT_NONE placeholder, not just a hole.
+                if maps_perms(addr).as_deref() != Some("---p") {
+                    return 24;
+                }
+                // Must SIGSEGV: the range is PROT_NONE now. Fault in a grandchild,
+                // so that a crash anywhere above cannot pass for this one. This also
+                // runs the reset path a second time (fork of a fork child).
+                let gc = in_child(|| {
+                    // Second reset: the child's own region is fenced as well.
+                    let (s, child_addr) = (Auto::stats(), n.as_ptr().addr());
+                    if s.regions != 0 || maps_perms(child_addr).as_deref() != Some("---p") {
+                        return 26;
+                    }
+                    unsafe { core::ptr::read_volatile(addr as *const u8) };
+                    23
+                });
+                if !(libc::WIFSIGNALED(gc) && libc::WTERMSIG(gc) == libc::SIGSEGV) {
+                    // Pass the grandchild's own code through (e.g. 26) so the failure says which.
+                    return if libc::WIFEXITED(gc) {
+                        libc::WEXITSTATUS(gc)
+                    } else {
+                        25
+                    };
+                }
+                0
+            });
+            assert_eq!(exit_code(st), 0);
+            assert_eq!(&v[..], b"not a real secret, test pattern");
+        }
+
+        /// A sys allocation from before fork is fenced in the child, and freeing it
+        /// there is a no-op.
+        #[test]
+        fn sys_allocations_are_fenced_after_fork() {
+            use crate::sys;
+            let l = Layout::from_size_align(64, 8).unwrap();
+            let p = sys::Plain.allocate(l).unwrap().cast::<u8>();
+            unsafe { p.as_ptr().write_bytes(PATTERN, 64) };
+            let addr = p.addr().get();
+            let st = in_child(|| {
+                if sys::backing_of(p).is_some() {
+                    return 30;
+                }
+                unsafe { sys::Plain.deallocate(p, l) };
+                if maps_perms(addr).as_deref() != Some("---p") {
+                    return 31;
+                }
+                0
+            });
+            assert_eq!(exit_code(st), 0);
+            assert!(
+                unsafe { core::slice::from_raw_parts(p.as_ptr(), 64) }
+                    .iter()
+                    .all(|b| *b == PATTERN)
+            );
+            unsafe { sys::Plain.deallocate(p, l) };
+        }
+
+        /// A heap that is not one of the process-wide pools resets itself on its
+        /// first use in a fork child.
+        #[test]
+        fn user_heaps_reset_lazily_after_fork() {
+            let heap = SizeClass::new_in(sys::Plain);
+            let l = Layout::from_size_align(64, 8).unwrap();
+            let p = heap.allocate(l).unwrap().cast::<u8>();
+            unsafe { p.as_ptr().write_bytes(PATTERN, 64) };
+            let addr = p.addr().get();
+            let st = in_child(|| {
+                unsafe { heap.deallocate(p, l) };
+                let s = heap.stats();
+                if s.regions != 0 || s.dead_bytes == 0 || s.foreign_frees != 0 {
+                    return 40;
+                }
+                if maps_perms(addr).as_deref() != Some("---p") {
+                    return 41;
+                }
+                let q = heap.allocate(l).unwrap();
+                if q.cast::<u8>().addr().get() == addr {
+                    return 42;
+                }
+                0
+            });
+            assert_eq!(exit_code(st), 0);
+            assert!(
+                unsafe { core::slice::from_raw_parts(p.as_ptr(), 64) }
+                    .iter()
+                    .all(|b| *b == PATTERN)
+            );
+            unsafe { heap.deallocate(p, l) };
+        }
+
+        /// Dropping a heap in a fork child before using it must not give the
+        /// parent's (uninherited) chunks back: they are fenced off, and must stay
+        /// so.
+        #[test]
+        fn dropping_a_heap_in_a_fork_child_keeps_the_fence() {
+            let heap = SizeClass::new_in(sys::Plain);
+            let l = Layout::from_size_align(64, 8).unwrap();
+            let p = heap.allocate(l).unwrap().cast::<u8>();
+            let addr = p.addr().get();
+            let st = in_child(|| {
+                if maps_perms(addr).as_deref() != Some("---p") {
+                    return 60;
+                }
+                drop(heap);
+                if maps_perms(addr).as_deref() != Some("---p") {
+                    return 61;
+                }
+                0
+            });
+            assert_eq!(exit_code(st), 0);
+        }
+
+        /// A heap over ordinary memory keeps it in a fork child: blocks from
+        /// before the fork stay usable and are freed (and wiped) normally there.
+        #[test]
+        fn heap_over_global_keeps_its_memory_in_a_fork_child() {
+            let heap = SizeClass::new_in(std::alloc::Global);
+            let mut v: Vec<u8, _> = Vec::new_in(&heap);
+            v.extend_from_slice(b"test pattern, not a secret");
+            let before = heap.stats();
+            let st = in_child(|| {
+                if heap.stats() != before || v[..4] != *b"test" {
+                    return 62;
+                }
+                v.resize(4096, PATTERN);
+                drop(v);
+                if !heap.lock().all_free_memory_zero() || heap.stats().regions == 0 {
+                    return 63;
+                }
+                0
+            });
+            assert_eq!(exit_code(st), 0);
+        }
+
+        /// Number of open `memfd_secret` files.
+        fn secret_fds() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+                .filter(|t| t.to_string_lossy().contains("secretmem"))
+                .count()
+        }
+
+        /// A fork child's pool forgets the parent's blocks, so once the child
+        /// frees its own secrets it holds no `memfd_secret` file, even though the
+        /// parent's blocks are never freed there.
+        #[test]
+        fn fork_child_releases_its_own_memfd() {
+            if !memfd_secret_available() {
+                return;
+            }
+            let parent: SecretBytes<MemfdSecret> = match try_bytes_from(b"test pattern") {
+                Ok(v) => v,
+                Err(_) => return eprintln!("memfd_secret mapping refused, skipping"),
+            };
+            let st = in_child(|| {
+                let mine: SecretBytes<MemfdSecret> = match try_bytes_from(b"test pattern") {
+                    Ok(v) => v,
+                    Err(_) => return 0,
+                };
+                if secret_fds() == 0 {
+                    return 80;
+                }
+                drop(mine);
+                secret_fds() as i32
+            });
+            assert_eq!(exit_code(st), 0);
+            drop(parent);
+        }
+
+        /// A fork child closes every region's `memfd_secret` file right away,
+        /// including those of a heap it never touches.
+        #[test]
+        fn fork_child_closes_heap_memfds() {
+            if !memfd_secret_available() {
+                return;
+            }
+            let heap = SizeClass::new_in(sys::MemfdSecret);
+            let l = Layout::from_size_align(64, 8).unwrap();
+            let Ok(p) = heap.allocate(l) else {
+                eprintln!("memfd_secret mapping refused (RLIMIT_MEMLOCK?), skipping");
+                return;
+            };
+            assert!(secret_fds() > 0);
+            let st = in_child(|| secret_fds() as i32);
+            assert_eq!(exit_code(st), 0);
+            unsafe { heap.deallocate(p.cast(), l) };
+        }
+
+        /// Stress test for the windows between the `sys` allocators creating or
+        /// mapping memory and the fork handlers seeing it. One thread keeps
+        /// creating `memfd_secret` heaps and another keeps allocating `mlock`ed
+        /// blocks while this one forks: no child may hold a `memfd_secret` file
+        /// or mapping, or a writable copy of an `mlock`ed block. The memfd mapping
+        /// window is hit about once in 30000 forks. About 8 s in release; run with
+        /// `--ignored`.
+        #[test]
+        #[ignore]
+        fn fork_never_races_memfd_creation_or_mapping() {
+            use std::sync::atomic::AtomicBool;
+            /// Not a size any other mapping in the test process has.
+            const MLOCK_BYTES: usize = 272 * 1024;
+            static STOP: AtomicBool = AtomicBool::new(false);
+            let memfd = memfd_secret_available().then(|| {
+                std::thread::spawn(|| {
+                    let l = Layout::from_size_align(64, 8).unwrap();
+                    while !STOP.load(Ordering::Relaxed) {
+                        let heap = SizeClass::with_config(
+                            sys::MemfdSecret,
+                            SizeClassConfig {
+                                region_bytes: Some(1 << 16),
+                                ..Default::default()
+                            },
+                        );
+                        if let Ok(p) = heap.allocate(l) {
+                            unsafe { heap.deallocate(p.cast(), l) };
+                        }
+                    }
+                })
+            });
+            let mlock = std::thread::spawn(|| {
+                let l = Layout::from_size_align(MLOCK_BYTES, 8).unwrap();
+                while !STOP.load(Ordering::Relaxed) {
+                    if let Ok(p) = sys::Mlock.allocate(l) {
+                        unsafe { sys::Mlock.deallocate(p.cast(), l) };
+                    }
+                }
+            });
+            let (mut leaked, mut copied) = (0, 0);
+            for _ in 0..10_000 {
+                let st = in_child(|| {
+                    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                    let secret = secret_fds() + maps.matches("secretmem").count();
+                    let copy = maps.lines().any(|l| {
+                        let mut it = l.split_whitespace();
+                        let (range, perms) = (it.next().unwrap(), it.next().unwrap());
+                        let (a, b) = range.split_once('-').unwrap();
+                        let len = usize::from_str_radix(b, 16).unwrap()
+                            - usize::from_str_radix(a, 16).unwrap();
+                        perms.starts_with("rw") && len == MLOCK_BYTES
+                    });
+                    (secret.min(1) + 2 * copy as usize) as i32
+                });
+                let c = exit_code(st);
+                leaked += (c & 1 != 0) as usize;
+                copied += (c & 2 != 0) as usize;
+            }
+            STOP.store(true, Ordering::Relaxed);
+            if let Some(t) = memfd {
+                t.join().unwrap();
+            }
+            mlock.join().unwrap();
+            assert_eq!(leaked, 0, "children with a secretmem file or mapping");
+            assert_eq!(copied, 0, "children with a copy of an mlocked block");
+        }
+
+        /// `VmFlags` of the mapping that holds `addr`, from `/proc/self/smaps`.
+        fn vm_flags(addr: usize) -> Option<String> {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+            let mut inside = false;
+            for l in smaps.lines() {
+                if let Some(flags) = l.strip_prefix("VmFlags:") {
+                    if inside {
+                        return Some(flags.trim().to_owned());
+                    }
+                } else if let Some((range, _)) = l.split_once(' ')
+                    && let Some((s, e)) = range.split_once('-')
+                    && let (Ok(s), Ok(e)) =
+                        (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+                {
+                    inside = s <= addr && addr < e;
+                }
+            }
+            None
+        }
+
+        /// A failed in-place grow leaves the rest of the reservation as it was:
+        /// `PROT_NONE` and inherited by fork children (no `dc`), not a hole.
+        #[test]
+        fn failed_mlock_grow_keeps_the_placeholder_inherited() {
+            let st = in_child(|| unsafe {
+                // A tiny mlock budget, without CAP_IPC_LOCK (which ignores it).
+                let lim = libc::rlimit {
+                    rlim_cur: 64 << 10,
+                    rlim_max: 64 << 10,
+                };
+                if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
+                    return 70;
+                }
+                if libc::geteuid() == 0 && (libc::setgid(65534) != 0 || libc::setuid(65534) != 0) {
+                    return 71;
+                }
+                let pg = crate::backing::page_size();
+                let Ok(p) =
+                    sys::Mlock.allocate_growable(Layout::from_size_align(pg, pg).unwrap(), 4 << 20)
+                else {
+                    return 72;
+                };
+                let (ptr, len) = (p.cast::<u8>(), p.len());
+                let old = Layout::from_size_align(len, pg).unwrap();
+                let new = Layout::from_size_align(1 << 20, pg).unwrap();
+                if sys::Mlock.grow_in_place(ptr, old, new).is_ok() {
+                    return 73;
+                }
+                let tail = ptr.addr().get() + len;
+                if maps_perms(tail).as_deref() != Some("---p") {
+                    return 74;
+                }
+                match vm_flags(tail) {
+                    Some(f) if !f.split(' ').any(|f| f == "dc") => {}
+                    _ => return 75,
+                }
+                sys::Mlock.deallocate(ptr, old);
+                0
+            });
+            assert_eq!(exit_code(st), 0);
         }
     }
 }

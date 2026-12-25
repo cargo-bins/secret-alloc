@@ -12,36 +12,41 @@ fn out_of_memory() -> io::Error {
 /// instead of aborting when `buf` cannot grow. Returns the number of bytes
 /// appended. On error, the bytes read so far stay in `buf`.
 ///
-/// The bytes only ever live in `buf` (no intermediate buffer). Reserve the
-/// expected length first to avoid moving them while growing (a move wipes
-/// the old block).
+/// This function keeps the bytes only in `buf`, but the reader may keep its
+/// own copy: pass an unbuffered one (a `File`, a socket), not `Stdin` or a
+/// `BufReader`, whose buffers are on the ordinary heap and never wiped.
+///
+/// Reserve at least one byte more than the expected length first, to avoid
+/// growing (moving, and wiping the old block) just to see the end of the
+/// input. When the length is known, use [`try_read_exact`].
 pub fn try_read_to_end<R: Read + ?Sized, A: Allocator>(
     r: &mut R,
     buf: &mut Vec<u8, A>,
 ) -> io::Result<usize> {
     let start = buf.len();
-    loop {
-        if buf.len() == buf.capacity() {
-            buf.try_reserve(buf.len().max(32))
-                .map_err(|_| out_of_memory())?;
+    // `buf[..len]` is data; the rest of `buf` is zeroed room for the reader,
+    // zeroed once and not again for every read.
+    let mut len = start;
+    let res = loop {
+        if len == buf.len() {
+            if len == buf.capacity() && buf.try_reserve(32).is_err() {
+                break Err(out_of_memory());
+            }
+            buf.resize(buf.capacity(), 0);
         }
-        let len = buf.len();
-        // Within capacity: no reallocation. Zeroed so the reader gets
-        // initialised memory.
-        buf.resize(buf.capacity(), 0);
-        let res = r.read(&mut buf[len..]);
-        let n = *res.as_ref().unwrap_or(&0);
-        buf.truncate(len + n);
-        match res {
-            Ok(0) => return Ok(buf.len() - start),
-            Ok(_) => {}
+        match r.read(&mut buf[len..]) {
+            Ok(0) => break Ok(len - start),
+            Ok(n) => len += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+            Err(e) => break Err(e),
         }
-    }
+    };
+    buf.truncate(len);
+    res
 }
 
-/// Read exactly `len` bytes into a new `Vec` in `alloc`. Fails with
+/// Read exactly `len` bytes into a new `Vec` in `alloc` (from an unbuffered
+/// reader, as for [`try_read_to_end`]). Fails with
 /// [`ErrorKind::OutOfMemory`] instead of aborting, and with
 /// [`ErrorKind::UnexpectedEof`] if the reader ends early (the partial bytes
 /// are freed, and so wiped if `alloc` wipes).

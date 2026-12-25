@@ -43,6 +43,10 @@ fn heap_reserve_and_keep_memory() {
     assert_eq!(heap.reserve(1), Ok(BackingKind::Plain));
     assert_eq!(heap.stats().regions, 1);
     assert_eq!(heap.backing_kind(), Some(BackingKind::Plain));
+    // A failed allocation or reserve does not take the reserve away.
+    assert!(try_vec_with_capacity::<u8, _>(isize::MAX as usize, &heap).is_err());
+    assert!(heap.reserve(isize::MAX as usize).is_err());
+    assert_eq!(heap.stats().regions, 1);
     drop(try_vec_with_capacity::<u8, _>(8, &heap).unwrap());
     assert_eq!(heap.stats().regions, 0);
     assert_eq!(heap.backing_kind(), None);
