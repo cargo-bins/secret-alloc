@@ -19,6 +19,12 @@ windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Syst
 allocator-api2 = "0.4"
 talc = "5"
 
+[features]
+# fork(2) support: handlers that let a child keep allocating (see the crate docs).
+fork = []
+# Public access to the layers underneath (`sys`, `SizeClass`, `Reclaim`, ...).
+unstable = []
+
 [lints.rust]
 # Kani (the model checker that checks src/proofs.rs) sets cfg(kani).
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

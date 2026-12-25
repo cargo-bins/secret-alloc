@@ -1,19 +1,27 @@
 use super::*;
+#[allow(unused_imports)]
+use crate::{
+    heap::SizeClassConfig,
+    reclaim::{Idle, Reclaim},
+    slice::SliceAlloc,
+    sys::Source,
+    wrap::ZeroOnDealloc,
+};
 
 /// Test data only; never a real secret.
 const PATTERN: u8 = 0xA5;
 
 /// Pool-logic tests use ordinary pages: on newer kernels memfd_secret is
 /// charged per user, and parallel tests would eat each other's budget.
-fn pool_new(cfg: PoolConfig, kinds: &[BackingKind], min: BackingKind) -> Pool {
-    Pool::from_parts(cfg, kinds, min)
+fn pool_new(cfg: HeapConfig, kinds: &[BackingKind], min: BackingKind) -> Pool {
+    Pool::from_parts(&cfg, kinds, min)
 }
 
 fn plain() -> Pool {
-    pool_new(PoolConfig::default(), Plain::KINDS, Plain::DEFAULT_MIN)
+    pool_new(HeapConfig::default(), Plain::KINDS, Plain::DEFAULT_MIN)
 }
 
-fn auto(cfg: PoolConfig) -> Pool {
+fn auto(cfg: HeapConfig) -> Pool {
     pool_new(cfg, Auto::KINDS, Auto::DEFAULT_MIN)
 }
 
@@ -287,7 +295,7 @@ fn stress_threads_keep_invariant() {
 
 #[test]
 fn try_helpers_do_not_abort() {
-    let cfg = PoolConfig {
+    let cfg = HeapConfig {
         simulate_no_memfd_secret: true,
         simulate_no_mlock: true,
         ..Default::default()
@@ -298,6 +306,76 @@ fn try_helpers_do_not_abort() {
     assert!(v.try_push(1u8).is_err());
     assert!(v.try_extend_from_slice(&[1, 2, 3]).is_err());
     assert!(try_box_in(5u32, &pool).is_err());
+}
+
+#[test]
+fn secret_debug_is_redacted() {
+    let pool = plain();
+    let mut v = try_vec_with_capacity::<u8, _>(16, &pool).unwrap();
+    v.extend_from_slice(b"test pattern");
+    let s = Secret::new(v);
+    assert_eq!(format!("{s:?}"), "Secret([REDACTED])");
+    assert_eq!(format!("{:?}", Some(&s)), "Some(Secret([REDACTED]))");
+    assert_eq!(s.expose_str(), Ok("test pattern"));
+    assert_eq!(s.into_inner().len(), 12);
+}
+
+/// Hands out its data a few bytes at a time, with an `Interrupted` in between.
+struct Trickle<'a> {
+    data: &'a [u8],
+    interrupt: bool,
+}
+
+impl std::io::Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.interrupt = !self.interrupt;
+        if self.interrupt {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let n = buf.len().min(self.data.len()).min(7);
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+#[test]
+fn read_helpers_fill_secret_memory() {
+    let data: Vec<u8> = (0..100u8).collect();
+    let pool = plain();
+    let mut v = Vec::new_in(&pool);
+    v.extend_from_slice(b"ab");
+    let mut r = Trickle {
+        data: &data,
+        interrupt: false,
+    };
+    assert_eq!(try_read_to_end(&mut r, &mut v).unwrap(), 100);
+    assert_eq!(&v[..2], b"ab");
+    assert_eq!(&v[2..], &data[..]);
+
+    let mut r = Trickle {
+        data: &data,
+        interrupt: false,
+    };
+    let v = try_read_exact(&mut r, 50, &pool).unwrap();
+    assert_eq!(&v[..], &data[..50]);
+    let e = try_read_exact(&mut r, 51, &pool).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn read_helpers_report_out_of_memory() {
+    let pool = auto(HeapConfig {
+        simulate_no_memfd_secret: true,
+        simulate_no_mlock: true,
+        ..Default::default()
+    });
+    let mut r: &[u8] = b"test pattern";
+    let mut v = Vec::new_in(&pool);
+    let e = try_read_to_end(&mut r, &mut v).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+    let e = try_read_exact(&mut r, 4, &pool).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
 }
 
 // ---------- real backings (Linux only) ----------
@@ -417,12 +495,9 @@ fn zero_on_dealloc_wipes_every_block() {
 fn newest_region_grows_in_place_and_blocks_grow_with_it() {
     let pg = plain().lock().page_size();
     let pool = pool_new(
-        PoolConfig {
-            size_class: SizeClassConfig {
-                chunk_bytes: Some(pg),
-                region_bytes: Some(256 * pg),
-                ..Default::default()
-            },
+        HeapConfig {
+            chunk_bytes: Some(pg),
+            region_bytes: Some(256 * pg),
             ..Default::default()
         },
         Plain::KINDS,
@@ -528,18 +603,11 @@ fn huge_requests_fail_without_panicking() {
     let heap = SizeClass::with_config(
         sys::Plain,
         SizeClassConfig {
-            chunk_bytes: Some(isize::MAX as usize),
+            chunk_bytes: Some(usize::MAX),
             ..Default::default()
         },
     );
     assert!(heap.allocate(Layout::new::<u64>()).is_err());
-}
-
-#[test]
-fn backing_kind_all_is_in_declaration_order() {
-    for (i, k) in BackingKind::ALL.into_iter().enumerate() {
-        assert_eq!(k as usize, i);
-    }
 }
 
 /// `Reclaim` creates its allocator on the first allocation and drops it once
@@ -737,9 +805,11 @@ mod unix {
 
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux {
+    #[cfg(feature = "fork")]
     use super::unix::{exit_code, in_child};
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    #[cfg(feature = "fork")]
+    use std::sync::atomic::Ordering;
 
     /// Kernels before 6.5 (or with `secretmem.enable=0`, or under seccomp) have no memfd_secret.
     fn memfd_secret_available() -> bool {
@@ -754,63 +824,54 @@ mod linux {
 
     #[test]
     fn backing_levels_by_simulation() {
-        let kinds = |cfg: PoolConfig| {
+        let kinds = |cfg: HeapConfig| {
             let pool = auto(cfg);
             let r = pool.allocate(Layout::new::<u64>()).map(|p| unsafe {
                 pool.deallocate(p.cast(), Layout::new::<u64>());
             });
             (r.is_ok(), pool.lock().backing_kind())
         };
-        let base = PoolConfig::default();
-        let no_memfd = PoolConfig {
+        let base = HeapConfig::default();
+        let no_memfd = HeapConfig {
             simulate_no_memfd_secret: true,
             ..base.clone()
         };
-        let none = PoolConfig {
+        let none = HeapConfig {
             simulate_no_mlock: true,
             ..no_memfd.clone()
         };
         assert_eq!(kinds(no_memfd), (true, Some(BackingKind::Mlocked)));
         assert_eq!(kinds(none.clone()), (false, None));
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        let degrade = PoolConfig {
+        let plain = HeapConfig {
             min_backing: Some(BackingKind::Plain),
-            size_class: SizeClassConfig {
-                on_degrade: Some(|k| {
-                    assert_eq!(k, BackingKind::Plain);
-                    CALLS.fetch_add(1, Ordering::Relaxed);
-                }),
-                ..Default::default()
-            },
             ..none
         };
-        assert_eq!(kinds(degrade), (true, Some(BackingKind::Plain)));
-        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(kinds(plain), (true, Some(BackingKind::Plain)));
     }
 
     #[test]
     fn fixed_backends_never_fall_back() {
-        let only = |kinds: &'static [BackingKind], cfg: PoolConfig| {
+        let only = |kinds: &'static [BackingKind], cfg: HeapConfig| {
             let pool = pool_new(cfg, kinds, kinds[0]);
             let ok = try_vec_with_capacity::<u8, _>(8, &pool).is_ok();
             (ok, pool.lock().backing_kind())
         };
-        let no_mlock = PoolConfig {
+        let no_mlock = HeapConfig {
             simulate_no_mlock: true,
             ..Default::default()
         };
-        let no_memfd = PoolConfig {
+        let no_memfd = HeapConfig {
             simulate_no_memfd_secret: true,
             ..Default::default()
         };
         assert_eq!(only(Mlocked::KINDS, no_mlock), (false, None));
         assert_eq!(only(MemfdSecret::KINDS, no_memfd), (false, None));
         assert_eq!(
-            only(Plain::KINDS, PoolConfig::default()),
+            only(Plain::KINDS, HeapConfig::default()),
             (true, Some(BackingKind::Plain))
         );
         // min_backing: Auto restricted to memfd_secret behaves like MemfdSecret.
-        let strict = PoolConfig {
+        let strict = HeapConfig {
             min_backing: Some(BackingKind::MemfdSecret),
             simulate_no_memfd_secret: true,
             ..Default::default()
@@ -838,7 +899,7 @@ mod linux {
         if !memfd_secret_available() {
             return;
         }
-        let pool = auto(PoolConfig::default());
+        let pool = auto(HeapConfig::default());
         let v = try_vec_with_capacity::<u8, _>(100, &pool).unwrap();
         assert_eq!(pool.lock().backing_kind(), Some(BackingKind::MemfdSecret));
         drop(v);
@@ -848,6 +909,8 @@ mod linux {
     /// newer ones (7.3+, backports) charge pages per user at first touch and
     /// SIGBUS past the limit, which the prefault turns into a failed mapping.
     /// Either way: allocations fail or fall back, and nothing gets SIGBUS.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn memlock_exhaustion_never_sigbus() {
         if !memfd_secret_available() {
@@ -867,11 +930,8 @@ mod linux {
             if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
                 return 11;
             }
-            let chunk = PoolConfig {
-                size_class: SizeClassConfig {
-                    chunk_bytes: Some(16 * 1024),
-                    ..Default::default()
-                },
+            let chunk = HeapConfig {
+                chunk_bytes: Some(16 * 1024),
                 ..Default::default()
             };
             let fill = |v: &mut Vec<u8, &Pool>| v.resize(v.capacity(), PATTERN);
@@ -898,7 +958,7 @@ mod linux {
             drop(pool);
 
             // Auto down to Plain: everything succeeds and is writable.
-            let pool = auto(PoolConfig {
+            let pool = auto(HeapConfig {
                 min_backing: Some(BackingKind::Plain),
                 ..chunk
             });
@@ -920,6 +980,8 @@ mod linux {
 
     /// Child: pool is reset, inherited pointers fault, freeing them is a no-op,
     /// new allocations work. Parent: data intact.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn fork_resets_pool_and_fences_parent_memory() {
         let mut v: SecretBytes = Vec::with_capacity_in(64, SecretAlloc::new());
@@ -993,6 +1055,8 @@ mod linux {
 
     /// A sys allocation from before fork is fenced in the child, and freeing it
     /// there is a no-op.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn sys_allocations_are_fenced_after_fork() {
         use crate::sys;
@@ -1021,6 +1085,8 @@ mod linux {
 
     /// A heap that is not one of the process-wide pools resets itself on its
     /// first use in a fork child.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn user_heaps_reset_lazily_after_fork() {
         let heap = SizeClass::new_in(sys::Plain);
@@ -1055,6 +1121,8 @@ mod linux {
     /// Dropping a heap in a fork child before using it must not give the
     /// parent's (uninherited) chunks back: they are fenced off, and must stay
     /// so.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn dropping_a_heap_in_a_fork_child_keeps_the_fence() {
         let heap = SizeClass::new_in(sys::Plain);
@@ -1076,6 +1144,8 @@ mod linux {
 
     /// A heap over ordinary memory keeps it in a fork child: blocks from
     /// before the fork stay usable and are freed (and wiped) normally there.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn heap_over_global_keeps_its_memory_in_a_fork_child() {
         let heap = SizeClass::new_in(std::alloc::Global);
@@ -1097,6 +1167,7 @@ mod linux {
     }
 
     /// Number of open `memfd_secret` files.
+    #[cfg(feature = "fork")]
     fn secret_fds() -> usize {
         std::fs::read_dir("/proc/self/fd")
             .unwrap()
@@ -1108,6 +1179,8 @@ mod linux {
     /// A fork child's pool forgets the parent's blocks, so once the child
     /// frees its own secrets it holds no `memfd_secret` file, even though the
     /// parent's blocks are never freed there.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn fork_child_releases_its_own_memfd() {
         if !memfd_secret_available() {
@@ -1134,6 +1207,8 @@ mod linux {
 
     /// A fork child closes every region's `memfd_secret` file right away,
     /// including those of a heap it never touches.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn fork_child_closes_heap_memfds() {
         if !memfd_secret_available() {
@@ -1158,6 +1233,8 @@ mod linux {
     /// or mapping, or a writable copy of an `mlock`ed block. The memfd mapping
     /// window is hit about once in 30000 forks. About 8 s in release; run with
     /// `--ignored`.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     #[ignore]
     fn fork_never_races_memfd_creation_or_mapping() {
@@ -1227,12 +1304,9 @@ mod linux {
         }
         let pg = crate::backing::page_size();
         let pool = pool_new(
-            PoolConfig {
-                size_class: SizeClassConfig {
-                    chunk_bytes: Some(pg),
-                    region_bytes: Some(256 * pg),
-                    ..Default::default()
-                },
+            HeapConfig {
+                chunk_bytes: Some(pg),
+                region_bytes: Some(256 * pg),
                 ..Default::default()
             },
             MemfdSecret::KINDS,
@@ -1281,6 +1355,7 @@ mod linux {
     }
 
     /// `VmFlags` of the mapping that holds `addr`, from `/proc/self/smaps`.
+    #[cfg(feature = "fork")]
     fn vm_flags(addr: usize) -> Option<String> {
         let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
         let mut inside = false;
@@ -1301,6 +1376,8 @@ mod linux {
 
     /// A failed in-place grow leaves the rest of the reservation as it was:
     /// `PROT_NONE` and inherited by fork children (no `dc`), not a hole.
+    // The child allocates: needs the `fork` feature.
+    #[cfg(feature = "fork")]
     #[test]
     fn failed_mlock_grow_keeps_the_placeholder_inherited() {
         let st = in_child(|| unsafe {
@@ -1354,11 +1431,8 @@ mod linux {
         }
         for (kinds, min, guard, perms) in cases {
             let pool = pool_new(
-                PoolConfig {
-                    size_class: SizeClassConfig {
-                        chunk_bytes: Some(pg),
-                        ..Default::default()
-                    },
+                HeapConfig {
+                    chunk_bytes: Some(pg),
                     no_guard_pages: !guard,
                     ..Default::default()
                 },

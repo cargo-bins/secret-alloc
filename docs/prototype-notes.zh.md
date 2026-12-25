@@ -85,7 +85,7 @@ mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性
 
 - `sys` 注册表锁只保护记录：mmap/munmap 和擦除都在锁外做，压力测试不再需要每轮 sleep。
 - `Source` 新增 `inherited_by_fork_children`（默认 true；`sys` 为 false）和 `wipes_on_deallocate`（`sys` 为 true）：`Global`/`System` 上的 `SizeClass` 在 fork 子进程里继续用原来的内存；`sys` 的块释放时已擦除，`SizeClass` 不再擦两遍。
-- `SizeClass::with_config` 改收 `SizeClassConfig`（`chunk_bytes`/`region_bytes`/`page_bytes`/`on_degrade`），`PoolConfig` 通过 `size_class` 字段内嵌它。
+- `SizeClass::with_config` 改收 `SizeClassConfig`（`chunk_bytes`/`region_bytes`/`page_bytes`；当时还有 `on_degrade`，后来删了），`PoolConfig` 通过 `size_class` 字段内嵌它。
 - 文档写明：talc 这类把元数据放在内存里的分配器套在 `sys` 上时，fork 子进程第一次使用会出错（内存已被隔离）。
 
 ### 懒初始化（2026-12-24）
@@ -103,3 +103,14 @@ mseal、空闲 region 归还 OS、按 size class 分锁、region 查找用线性
 - review 修改：`Reclaim` 不再自己计数，而是问 `A` 是否空闲（新 trait `Idle`，`SizeClass` 用 `Pages` 里的活块计数实现）。这样零大小块、double free、fork 子进程里继承的块都不会影响释放。零大小块不经过 `A`。
 - 全局池的 `on_degrade` 不再在锁内调用：heap 只把降级记到原子变量里，`SecretAlloc` 在锁外报告，每种 backing 每个进程只报告一次（fork 子进程重新开始）。
 - `init` 检查 `page_bytes`（返回 `InitError::PageBytes`），因为 heap 要到第一次分配才创建，那里不能 panic。`pin` 只在成功时生效。
+
+### 可维护性和实际使用 review 后的改动（2026-12-25）
+
+- 去掉全局配置：删除 `init`、`PoolConfig`、`InitError`。`SecretAlloc<B>` 只用固定默认值；需要配置时用自己持有的 `SecretHeap<B>`（`SecretHeap::new(HeapConfig)` 在构造时检查配置，返回 `ConfigError::{PageBytes, NoBacking}`），用 `&heap` 分配。库应该用 `SecretAlloc<Auto>`，配置留给应用。
+- `reserve_bytes` 拆成 `HeapConfig::keep_memory`（从第一次分配起一直保留内存）和 `heap.reserve(n)`（现在就映射，返回最弱的 backing；不 pin，heap 下次空闲时还掉）。
+- 删除 `on_degrade`：降级可以用 `backing_kind()`/`stats()` 查询，回调带来的锁和重入问题不值得。
+- fork 支持移到 cargo feature `fork`（默认关）：atfork 处理、子进程关闭 memfd、`PROT_NONE` 隔离、heap 的 generation 检查（`src/heap/fork.rs`）、`sys` 注册表的 dead 列表都在 feature 后面。基础部分保留 `MADV_DONTFORK` 和 `O_CLOEXEC`。没开 feature 时，fork 子进程只能 `exec` 或 `_exit`，在那之前仍持有父进程的 memfd fd。
+- 公开 API 缩小：`sys`、`Source`、`Idle`、`Reclaim`、`SizeClass`、`SizeClassConfig`、`SliceAlloc`、`ZeroOnDealloc` 只在 `unstable` feature 下公开。
+- 新增 `Secret<T>`（`Debug` 输出 `Secret([REDACTED])`，没有 `Deref`/`Display`，用 `expose` 读；`Secret<Vec<u8, A>>::expose_str`），和读取 helper `try_read_to_end`/`try_read_exact`（直接读进 secret 内存，分配失败返回 `ErrorKind::OutOfMemory` 而不是 abort）。
+- README 加了用法示例、设置建议（桌面用默认，服务器用 `keep_memory` + `reserve`）和限制：memfd_secret 页不能被内核 pin（`O_DIRECT`、io_uring 注册缓冲区、`vmsplice` 返回 `EFAULT`），7.3 起按用户计入 `RLIMIT_MEMLOCK`。
+- CI 跑默认、`--features fork`、`--all-features` 三种组合。

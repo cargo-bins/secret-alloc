@@ -18,13 +18,6 @@ pub enum BackingKind {
 }
 
 impl BackingKind {
-    /// Every kind, in declaration order (`ALL[k as usize] == k`).
-    pub(crate) const ALL: [BackingKind; 3] = [
-        BackingKind::MemfdSecret,
-        BackingKind::Mlocked,
-        BackingKind::Plain,
-    ];
-
     pub fn is_weaker_than(self, other: BackingKind) -> bool {
         self > other
     }
@@ -41,6 +34,7 @@ pub(crate) struct Mapping {
     pub(crate) reserved: usize,
     pub(crate) kind: BackingKind,
     area: NonNull<u8>,
+    #[cfg_attr(not(any(feature = "fork", all(unix, not(miri)))), allow(dead_code))]
     area_len: usize,
     /// The memfd_secret file behind the region, kept to extend it. Closed
     /// when the mapping is dropped.
@@ -60,10 +54,10 @@ pub(crate) fn page_size() -> usize {
 /// across fork and the child closes them all, so a child never keeps the
 /// parent's secret files open, whether or not it ever touches the heap that
 /// owned them.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), feature = "fork"))]
 pub(crate) static MEMFDS: std::sync::Mutex<Vec<libc::c_int>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), feature = "fork"))]
 pub(crate) fn memfds() -> std::sync::MutexGuard<'static, Vec<libc::c_int>> {
     MEMFDS
         .lock()
@@ -119,11 +113,13 @@ impl Mapping {
     /// if the placeholder could not be mapped (e.g. ENOMEM). Forgets the
     /// region's file, which the fork child handler has closed; does not
     /// allocate.
+    #[cfg(feature = "fork")]
     #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
     pub(crate) fn tombstone(&mut self) -> bool {
         imp::tombstone(self)
     }
 
+    #[cfg(feature = "fork")]
     pub(crate) fn overlaps(&self, start: usize, len: usize) -> bool {
         let base = self.area.addr().get();
         start < base + self.area_len && base < start + len
@@ -152,11 +148,13 @@ impl Mapping {
 mod imp {
     use super::*;
     use core::ptr::null_mut;
+    #[cfg(target_os = "linux")]
+    use libc::MAP_SHARED;
     use libc::{
         MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, c_int, c_void,
     };
-    #[cfg(target_os = "linux")]
-    use libc::{MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_SHARED};
+    #[cfg(all(target_os = "linux", feature = "fork"))]
+    use libc::{MAP_FIXED_NOREPLACE, MAP_NORESERVE};
     #[cfg(target_os = "linux")]
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
@@ -194,13 +192,17 @@ mod imp {
 
     #[cfg(target_os = "linux")]
     impl SecretFd {
-        /// Created under the [`memfds`] lock, which the fork handlers take: a
-        /// fork from another thread happens either before the file exists or
-        /// after it is listed (and the child closes it).
+        /// With the `fork` feature, created under the [`memfds`] lock, which
+        /// the fork handlers take: a fork from another thread happens either
+        /// before the file exists or after it is listed (and the child closes
+        /// it).
         fn create(size: usize) -> io::Result<Self> {
+            #[cfg(feature = "fork")]
             let mut fds = memfds();
+            #[cfg(feature = "fork")]
             fds.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
             let raw = memfd_secret(size)?.into_raw_fd();
+            #[cfg(feature = "fork")]
             fds.push(raw);
             Ok(SecretFd(raw))
         }
@@ -209,7 +211,9 @@ mod imp {
     #[cfg(target_os = "linux")]
     impl Drop for SecretFd {
         fn drop(&mut self) {
+            #[cfg(feature = "fork")]
             let mut fds = memfds();
+            #[cfg(feature = "fork")]
             if let Some(i) = fds.iter().position(|f| *f == self.0) {
                 fds.swap_remove(i);
             }
@@ -384,6 +388,7 @@ mod imp {
         let prot = PROT_READ | PROT_WRITE;
         // Until DONTFORK is set, hold the lock the fork handlers take, so that
         // a fork from another thread never gets a shared view of the file.
+        #[cfg(feature = "fork")]
         let fds = memfds();
         let tmp = check(unsafe { libc::mmap(null_mut(), add, prot, MAP_SHARED, fd, off) })?;
         // Pages a failed prefault did fault in stay in the file (zero) and are
@@ -396,6 +401,7 @@ mod imp {
             undo_tmp();
             return Err(e);
         }
+        #[cfg(feature = "fork")]
         drop(fds);
         if let Err(e) = unsafe { prefault(zero.as_raw_fd(), tmp, add) } {
             undo_tmp();
@@ -462,6 +468,7 @@ mod imp {
         unsafe { libc::munmap(m.area.as_ptr().cast(), m.area_len) };
     }
 
+    #[cfg(feature = "fork")]
     pub(super) fn tombstone(m: &mut Mapping) -> bool {
         // The fork child handler already closed it (see `MEMFDS`): don't close
         // it again, the number may belong to a new file by now.
@@ -562,6 +569,7 @@ mod imp {
         unsafe { VirtualFree(m.area.as_ptr().cast(), 0, MEM_RELEASE) };
     }
 
+    #[cfg(feature = "fork")]
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn tombstone(_: &mut Mapping) -> bool {
         true
@@ -621,6 +629,7 @@ mod imp {
         }
     }
 
+    #[cfg(feature = "fork")]
     #[cfg_attr(any(miri, not(unix)), allow(dead_code))]
     pub(super) fn tombstone(_: &mut Mapping) -> bool {
         true

@@ -819,6 +819,7 @@ impl Pages {
         }
     }
 
+    #[cfg(feature = "fork")]
     pub(crate) fn forget_all(&mut self) {
         // Moved or leaked, never freed: this runs in the fork child handler.
         core::mem::forget(core::mem::take(&mut self.areas));
