@@ -90,6 +90,15 @@ fn heap_checks_its_config() {
         SecretHeap::<Mlocked>::new(bad).unwrap_err(),
         ConfigError::PageBytes
     );
+    // Above the bookkeeping's 1 GiB cap.
+    let huge = HeapConfig {
+        page_bytes: Some(1 << 31),
+        ..Default::default()
+    };
+    assert_eq!(
+        SecretHeap::<Mlocked>::new(huge).unwrap_err(),
+        ConfigError::PageBytes
+    );
     let stronger = HeapConfig {
         min_backing: Some(BackingKind::Mlocked),
         ..Default::default()

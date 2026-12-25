@@ -51,6 +51,8 @@ With the `unstable` feature the layers underneath are public (their API may chan
 - `Reclaim<A>`: creates an `Idle` allocator on first use and drops it once it has no live block.
 - `SliceAlloc` (a `SizeClass` over your own buffer) and `ZeroOnDealloc<A>` (zero-on-free for any allocator, e.g. `talc` over a `sys` allocator).
 
+The heap is checked against a small spec (refinement), with contracts on its bookkeeping and Kani proofs of its arithmetic: see [docs/verification.md](docs/verification.md).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

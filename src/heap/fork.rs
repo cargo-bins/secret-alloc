@@ -46,6 +46,14 @@ impl State {
         self.dead.iter().any(|&(a, l)| addr.wrapping_sub(a) < l)
     }
 
+    /// Fork part of `Inner::invariant`, for a heap with `chunks` chunks.
+    pub(super) fn invariant(&self, chunks: usize) -> Result<(), &'static str> {
+        if self.forget_on_fork && self.dead.capacity() < self.dead.len() + chunks {
+            return Err("the fork reset could allocate");
+        }
+        Ok(())
+    }
+
     pub(super) fn dead_bytes(&self) -> usize {
         self.dead.iter().map(|d| d.1).sum()
     }

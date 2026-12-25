@@ -24,3 +24,7 @@ talc = "5"
 fork = []
 # Public access to the layers underneath (`sys`, `SizeClass`, `Reclaim`, ...).
 unstable = []
+
+[lints.rust]
+# Kani (the model checker that checks src/proofs.rs) sets cfg(kani).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

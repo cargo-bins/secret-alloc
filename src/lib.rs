@@ -91,6 +91,8 @@
 //! such source), `Reclaim` (creates an allocator on first use, drops it when
 //! idle), `SliceAlloc` and `ZeroOnDealloc`. Their API may change.
 
+// Kani's pinned nightly predates the 1.100 stabilisation of `Allocator`.
+#![cfg_attr(kani, feature(allocator_api))]
 // Without `unstable`, parts of the layers are only used through the public
 // types; `--all-features` builds still catch real dead code.
 #![cfg_attr(not(feature = "unstable"), allow(dead_code))]
@@ -101,14 +103,21 @@ use core::ptr::NonNull;
 use std::collections::TryReserveError;
 
 mod backing;
+mod contract;
 #[cfg(feature = "fork")]
 mod fork;
 mod heap;
 mod pages;
+#[cfg(kani)]
+mod proofs;
 mod read;
 mod reclaim;
+#[cfg(test)]
+mod refine;
 mod secret;
 mod slice;
+#[cfg(test)]
+mod spec;
 #[cfg(feature = "unstable")]
 pub mod sys;
 #[cfg(not(feature = "unstable"))]
@@ -180,7 +189,7 @@ pub struct HeapConfig {
     /// Address space to keep for each chunk to grow into in place (default
     /// 1 GiB on 64-bit targets, 16 MiB elsewhere).
     pub region_bytes: Option<usize>,
-    /// Page size of the heap's bookkeeping (a power of two, at least 64;
+    /// Page size of the heap's bookkeeping (a power of two, 64 bytes to 1 GiB;
     /// default: the OS page size). Small blocks share a page; larger ones are
     /// runs of whole pages.
     pub page_bytes: Option<usize>,

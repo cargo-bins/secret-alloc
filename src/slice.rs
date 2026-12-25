@@ -41,7 +41,7 @@ impl<'a> SliceAlloc<'a> {
         Self::with_page_size(buf, crate::backing::page_size())
     }
 
-    /// Manage `buf` in pages of `page` bytes (a power of two, at least 64), e.g.
+    /// Manage `buf` in pages of `page` bytes (a power of two, 64 bytes to 1 GiB), e.g.
     /// smaller ones for a small buffer. Zeroes the buffer first. Fails if it
     /// does not hold one whole page.
     pub fn with_page_size(buf: &'a mut [MaybeUninit<u8>], page: usize) -> Result<Self, AllocError> {

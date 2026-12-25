@@ -6,6 +6,7 @@ mod fork;
 
 use crate::PoolStats;
 use crate::backing::{BackingKind, default_region_bytes, page_size};
+use crate::contract::{ensures, invariant, is_zero};
 use crate::pages::{Fail, Pages};
 use crate::sys::Source;
 use core::alloc::{AllocError, Allocator, Layout};
@@ -58,7 +59,7 @@ pub struct SizeClassConfig {
     /// Address space to keep for each chunk to grow into in place (default
     /// 1 GiB on 64-bit targets, 16 MiB elsewhere), for sources that can.
     pub region_bytes: Option<usize>,
-    /// Page size of the heap's bookkeeping (a power of two, at least 64;
+    /// Page size of the heap's bookkeeping (a power of two, 64 bytes to 1 GiB;
     /// default: the OS page size). Small blocks share a page; larger ones are
     /// runs of whole pages.
     pub page_bytes: Option<usize>,
@@ -80,6 +81,10 @@ pub(crate) struct Inner {
     weakest: Option<BackingKind>,
     foreign_frees: usize,
     pages: Pages,
+    /// Test-only: skip the invariant (it walks every page) in tests that
+    /// make big heaps and check something else.
+    #[cfg(test)]
+    pub(crate) skip_invariant: bool,
     #[cfg(feature = "fork")]
     fork: fork::State,
 }
@@ -125,6 +130,8 @@ impl Inner {
             weakest: None,
             foreign_frees: 0,
             pages,
+            #[cfg(test)]
+            skip_invariant: false,
             #[cfg(feature = "fork")]
             fork: fork::State::new(_source),
         }
@@ -135,10 +142,70 @@ impl Inner {
     #[inline]
     fn check_fork(&mut self) {}
 
-    fn owns(&self, addr: usize) -> bool {
-        self.chunks
-            .iter()
-            .any(|c| addr.wrapping_sub(c.mem.cast::<u8>().addr().get()) < c.mem.len())
+    /// The heap's invariant, on top of the bookkeeping's:
+    /// - chunks are disjoint from each other and from the dead ranges;
+    /// - every page the bookkeeping manages lies in a chunk, so a live block
+    ///   is always memory the heap owns (no separate ownership check needed);
+    /// - `dead` has room for every chunk, so the fork child reset never
+    ///   allocates.
+    pub(crate) fn invariant(&self) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if self.skip_invariant {
+            return Ok(());
+        }
+        self.pages.invariant()?;
+        let range = |c: &Chunk| {
+            let a = c.mem.cast::<u8>().addr().get();
+            (a, a + c.mem.len())
+        };
+        #[cfg(feature = "fork")]
+        let dead = |a, len| self.fork.overlaps_dead(a, len);
+        #[cfg(not(feature = "fork"))]
+        let dead = |_, _| false;
+        for (i, c) in self.chunks.iter().enumerate() {
+            let (a, e) = range(c);
+            if self.chunks[..i]
+                .iter()
+                .map(range)
+                .any(|(b, f)| a < f && b < e)
+                || dead(a, e - a)
+            {
+                return Err("chunks overlap each other or dead ranges");
+            }
+        }
+        for (start, len) in self.pages.areas() {
+            // Adjacent chunks can share an area: walk across them.
+            let mut at = start;
+            while at < start + len {
+                let Some((_, e)) = self
+                    .chunks
+                    .iter()
+                    .map(range)
+                    .find(|&(a, e)| a <= at && at < e)
+                else {
+                    return Err("managed memory outside every chunk");
+                };
+                at = e;
+            }
+        }
+        #[cfg(feature = "fork")]
+        self.fork.invariant(self.chunks.len())?;
+        Ok(())
+    }
+
+    /// For the exhaustive check: the bookkeeping's whole state.
+    #[cfg(test)]
+    pub(crate) fn state_key(&self) -> Vec<u64> {
+        self.pages.state_key()
+    }
+
+    /// For the refinement checks: the heap as the spec sees it.
+    #[cfg(test)]
+    pub(crate) fn view(&self) -> crate::spec::View {
+        crate::spec::View {
+            live: self.pages.live_blocks(),
+            managed: self.pages.areas().collect(),
+        }
     }
 
     // ---------- memory ----------
@@ -238,6 +305,20 @@ impl Inner {
     // ---------- blocks ----------
 
     fn alloc<A: Source>(&mut self, src: &A, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+        let r = self.alloc_inner(src, layout);
+        if let Ok(p) = r {
+            // What makes `allocate_zeroed` free: free memory is always zero.
+            // SAFETY: a new block of this size, not handed out yet.
+            ensures!(unsafe { is_zero(p, layout.size()) }, "new block is zero");
+        }
+        r
+    }
+
+    fn alloc_inner<A: Source>(
+        &mut self,
+        src: &A,
+        layout: Layout,
+    ) -> Result<NonNull<u8>, AllocError> {
         for _ in 0..3 {
             match self.pages.allocate(layout) {
                 Ok(p) => return Ok(p),
@@ -249,7 +330,7 @@ impl Inner {
     }
 
     fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
-        if !self.live(ptr) {
+        let Some(block) = self.pages.live(ptr) else {
             // Inherited from before fork: the memory is gone, nothing to wipe.
             #[cfg(feature = "fork")]
             if self.fork.is_dead(ptr.addr().get()) {
@@ -259,15 +340,11 @@ impl Inner {
             // count it.
             self.foreign_frees += 1;
             return;
-        }
-        // We handed out exactly layout.size() bytes.
-        wipe(ptr, layout.size());
-        // SAFETY: a live block, now zero.
-        unsafe { self.pages.deallocate(ptr, layout) };
-    }
-
-    fn live(&self, ptr: NonNull<u8>) -> bool {
-        self.owns(ptr.addr().get()) && self.pages.is_live(ptr)
+        };
+        // We handed out exactly layout.size() bytes, and the block is in a
+        // chunk (invariant), so the memory is ours to wipe.
+        wipe(ptr, layout.size().min(block.capacity()));
+        block.deallocate();
     }
 
     /// New block, copy `keep` bytes, wipe and free the old one.
@@ -294,19 +371,40 @@ impl Inner {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<u8>, AllocError> {
-        if !self.live(ptr) {
-            return Err(AllocError);
+        let r = self.grow_inner(src, ptr, old, new);
+        if let Ok(p) = r {
+            // What makes `grow_zeroed` free.
+            // SAFETY: the block is now at least `new.size()` bytes.
+            ensures!(
+                unsafe { is_zero(p.add(old.size()), new.size() - old.size()) },
+                "bytes added by grow are zero"
+            );
         }
-        if ptr.addr().get().is_multiple_of(new.align()) {
-            for attempt in 0..2 {
-                // SAFETY: live block of layout `old`, aligned for `new`.
-                match unsafe { self.pages.grow_in_place(ptr, old, new) } {
-                    // The added bytes were free, so they are zero.
-                    Ok(()) => return Ok(ptr),
-                    Err(Fail::NeedMemory(n))
-                        if attempt == 0 && self.add_memory(src, n, true).is_ok() => {}
-                    Err(_) => break,
-                }
+        r
+    }
+
+    fn grow_inner<A: Source>(
+        &mut self,
+        src: &A,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<u8>, AllocError> {
+        for attempt in 0..2 {
+            // Adding memory changes the bookkeeping, so the proof that the
+            // block is live is taken again after it (it still is).
+            let Some(block) = self.pages.live(ptr) else {
+                return Err(AllocError);
+            };
+            if !ptr.addr().get().is_multiple_of(new.align()) {
+                break;
+            }
+            match block.grow_in_place(new) {
+                // The added bytes were free, so they are zero.
+                Ok(()) => return Ok(ptr),
+                Err(Fail::NeedMemory(n))
+                    if attempt == 0 && self.add_memory(src, n, true).is_ok() => {}
+                Err(_) => break,
             }
         }
         self.moved(src, ptr, old, new, old.size())
@@ -319,13 +417,11 @@ impl Inner {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<u8>, AllocError> {
-        if !self.live(ptr) {
+        let Some(block) = self.pages.live(ptr) else {
             return Err(AllocError);
-        }
-        // SAFETY: live block of layout `old`, aligned for `new`, 0 < new <= old.
-        if ptr.addr().get().is_multiple_of(new.align())
-            && unsafe { self.pages.shrink_in_place(ptr, old, new) }
-        {
+        };
+        // 0 < new <= old <= the block's capacity.
+        if ptr.addr().get().is_multiple_of(new.align()) && block.shrink_in_place(new) {
             // Still under the lock, so nobody got the tail yet.
             // SAFETY: the old block's tail.
             wipe(unsafe { ptr.add(new.size()) }, old.size() - new.size());
@@ -373,20 +469,32 @@ impl Inner {
         self.page
     }
 
+    /// Test-only: the bookkeeping's page size.
+    #[cfg(test)]
+    pub(crate) fn block_page_size(&self) -> usize {
+        self.pages.page_size()
+    }
+
     /// Test-only: read heap memory through the chunk's own pointer, so that
     /// reading a freed block is not a use of a dangling user pointer.
     #[cfg(test)]
     pub(crate) fn peek(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
-        let c = self.chunks.iter().find(|c| {
-            let base = c.mem.cast::<u8>().addr().get();
-            base <= addr && addr + len <= base + c.mem.len()
-        })?;
-        let off = addr - c.mem.cast::<u8>().addr().get();
-        // SAFETY: inside the chunk; test code only.
-        Some(
-            unsafe { core::slice::from_raw_parts(c.mem.cast::<u8>().as_ptr().add(off), len) }
-                .to_vec(),
-        )
+        // The range can span adjacent chunks.
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let at = addr + out.len();
+            let c = self
+                .chunks
+                .iter()
+                .find(|c| at.wrapping_sub(c.mem.cast::<u8>().addr().get()) < c.mem.len())?;
+            let off = at - c.mem.cast::<u8>().addr().get();
+            let n = (len - out.len()).min(c.mem.len() - off);
+            // SAFETY: inside the chunk; test code only.
+            out.extend_from_slice(unsafe {
+                core::slice::from_raw_parts(c.mem.cast::<u8>().as_ptr().add(off), n)
+            });
+        }
+        Some(out)
     }
 
     #[cfg(test)]
@@ -462,7 +570,11 @@ impl<A: Source> SizeClass<A> {
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Inner, &A) -> R) -> R {
         let mut g = self.lock();
         g.check_fork();
-        f(&mut g, &self.source)
+        let r = f(&mut g, &self.source);
+        // Every operation goes through here, under the lock: checking the
+        // invariant on the way out checks it before the next one too.
+        invariant!(g);
+        r
     }
 
     /// Take at least `bytes` from the source up front; returns the weakest

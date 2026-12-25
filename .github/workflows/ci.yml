@@ -29,7 +29,7 @@ jobs:
       - run: uname -r && ulimit -l
       - run: cargo test
       - run: cargo test --all-features
-      - name: Fork race stress test
+      - name: Slow tests (fork race stress test, depth-5 refinement check)
         run: cargo test --release --features fork -- --ignored
       - name: Test as root (exercises dropping CAP_IPC_LOCK in the memlock test)
         run: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --all-features
